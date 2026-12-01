@@ -604,7 +604,7 @@ def create_mcp_server(
         except _WorkspaceError as exc:
             return _ws_error_dict(exc)
         with state.builder.lock:
-            res = GraphQuery(state.builder.graph).neighbors(
+            res = GraphQuery(state.builder.graph, index=state.builder._index).neighbors(
                 symbol, direction, language=language, path_prefix=path_prefix
             )
             res["workspace"] = state.root.as_posix()
@@ -635,7 +635,7 @@ def create_mcp_server(
         except _WorkspaceError as exc:
             return _ws_error_dict(exc)
         with state.builder.lock:
-            res = GraphQuery(state.builder.graph).impact_radius(
+            res = GraphQuery(state.builder.graph, index=state.builder._index).impact_radius(
                 symbol, max_depth, language=language, path_prefix=path_prefix
             )
             res["workspace"] = state.root.as_posix()
@@ -667,7 +667,9 @@ def create_mcp_server(
             except ValueError:
                 query_path = file_path
         with state.builder.lock:
-            res = GraphQuery(state.builder.graph).file_outline(query_path)
+            res = GraphQuery(state.builder.graph, index=state.builder._index).file_outline(
+                query_path
+            )
             res["workspace"] = state.root.as_posix()
             return res
 
@@ -692,7 +694,9 @@ def create_mcp_server(
         except _WorkspaceError as exc:
             return _ws_error_dict(exc)
         with state.builder.lock:
-            res = GraphQuery(state.builder.graph).trace_path(source, target)
+            res = GraphQuery(state.builder.graph, index=state.builder._index).trace_path(
+                source, target
+            )
             res["workspace"] = state.root.as_posix()
             return res
 
@@ -719,7 +723,7 @@ def create_mcp_server(
         except _WorkspaceError as exc:
             return [_ws_error_dict(exc)]
         with state.builder.lock:
-            return GraphQuery(state.builder.graph).locate(
+            return GraphQuery(state.builder.graph, index=state.builder._index).locate(
                 name, language=language, path_prefix=path_prefix
             )
 

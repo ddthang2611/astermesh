@@ -38,6 +38,36 @@ _JAVA_PRIMITIVES = frozenset({
 })
 _MAX_INHERIT_HOPS = 6
 _MAX_CHAIN_HOPS = 3
+_WRAPPER_CHAIN_PASS = frozenset({
+    "map",
+    "flatMap",
+    "filter",
+    "doOnNext",
+    "doOnSuccess",
+    "switchIfEmpty",
+    "defaultIfEmpty",
+    "onErrorResume",
+    "onErrorReturn",
+    "peek",
+})
+_WRAPPER_UNWRAP_METHODS = frozenset({
+    "block",
+    "blockFirst",
+    "blockLast",
+    "blockOptional",
+    "orElse",
+    "orElseGet",
+    "orElseThrow",
+    "get",
+    "join",
+    "getBody",
+    "getNow",
+    "single",
+    "singleOrEmpty",
+    "findFirst",
+    "findAny",
+    "next",
+})
 
 
 class JavaLinkStrategy(LanguageLinkStrategy):
@@ -47,15 +77,23 @@ class JavaLinkStrategy(LanguageLinkStrategy):
         self._entity_cache: dict[str, tuple[RawEntity, FileParseResult] | None] = {}
         self._ancestors_cache: dict[tuple[str, bool, bool], list[str]] = {}
         self._test_cache: dict[str, bool] = {}
+        self._type_cache: dict[tuple[str, str | None, str, bool], str | None] = {}
+        self._cache_index_id: int | None = None
 
     def invalidate(self) -> None:
         """Reset cached entity and hierarchy lookups."""
         self._entity_cache.clear()
         self._ancestors_cache.clear()
         self._test_cache.clear()
+        self._type_cache.clear()
+        self._cache_index_id = None
 
     def link_file(self, parsed: FileParseResult, ctx: LinkContext) -> None:
         """Link Java imports, inheritance, DI, and calls."""
+        idx_id = id(ctx.index)
+        if self._cache_index_id != idx_id:
+            self.invalidate()
+            self._cache_index_id = idx_id
         source_is_test = self._is_test(parsed.file_path, ctx)
         self._link_file_imports(parsed, ctx, source_is_test)
 
@@ -123,6 +161,27 @@ class JavaLinkStrategy(LanguageLinkStrategy):
             return target
         return None
 
+    def _resolve_in_package(
+        self,
+        pkg: str,
+        head: str,
+        sep: str,
+        rest: str,
+        cleaned: str,
+        parsed: FileParseResult,
+        ctx: LinkContext,
+        java_symtab: dict[str, str],
+        source_is_test: bool,
+    ) -> str | None:
+        for member_fqn in sorted(ctx.index.get_namespace_members("java", pkg, head)):
+            cand = f"{member_fqn}{sep}{rest}" if sep else member_fqn
+            if cand in java_symtab and self._is_allowed_target(cand, source_is_test, ctx):
+                return cand
+        pkg_cand = f"{pkg}.{cleaned}"
+        if pkg_cand in java_symtab and self._is_allowed_target(pkg_cand, source_is_test, ctx):
+            return pkg_cand
+        return self._lookup_alias(pkg_cand, parsed, ctx, source_is_test)
+
     def resolve_type(
         self,
         raw_type: str,
@@ -132,9 +191,33 @@ class JavaLinkStrategy(LanguageLinkStrategy):
         source_is_test: bool = False,
     ) -> str | None:
         """Resolve Java type strictly within java family."""
-        cleaned = strip_type_base(raw_type)
-        if not cleaned or cleaned.startswith("__ret__:") or cleaned in _JAVA_PRIMITIVES:
+        if (
+            not raw_type
+            or raw_type in _JAVA_PRIMITIVES
+            or raw_type.startswith(("__ret__:", "__wrap__:"))
+        ):
             return None
+        cache_key = (parsed.file_path, owner_fqn, raw_type, source_is_test)
+        if cache_key in self._type_cache:
+            return self._type_cache[cache_key]
+
+        cleaned = strip_type_base(raw_type)
+        if not cleaned or cleaned in _JAVA_PRIMITIVES:
+            self._type_cache[cache_key] = None
+            return None
+
+        resolved = self._resolve_type_uncached(cleaned, parsed, ctx, owner_fqn, source_is_test)
+        self._type_cache[cache_key] = resolved
+        return resolved
+
+    def _resolve_type_uncached(
+        self,
+        cleaned: str,
+        parsed: FileParseResult,
+        ctx: LinkContext,
+        owner_fqn: str | None,
+        source_is_test: bool,
+    ) -> str | None:
 
         java_symtab = ctx.index.get_symbol_table("java")
 
@@ -164,35 +247,20 @@ class JavaLinkStrategy(LanguageLinkStrategy):
             if alias_hit:
                 return alias_hit
 
-        # 4. same-package namespace members
-        if parsed.namespace_fqn:
-            for member_fqn in sorted(
-                ctx.index.get_namespace_members("java", parsed.namespace_fqn, head)
-            ):
-                cand = f"{member_fqn}{sep}{rest}" if sep else member_fqn
-                if cand in java_symtab and self._is_allowed_target(cand, source_is_test, ctx):
-                    return cand
-            pkg_cand = f"{parsed.namespace_fqn}.{cleaned}"
-            if pkg_cand in java_symtab and self._is_allowed_target(pkg_cand, source_is_test, ctx):
-                return pkg_cand
-            alias_hit = self._lookup_alias(pkg_cand, parsed, ctx, source_is_test)
-            if alias_hit:
-                return alias_hit
+        # 4. same-package & wildcard package imports
+        candidate_pkgs = (
+            [parsed.namespace_fqn, *parsed.wildcard_imports]
+            if parsed.namespace_fqn
+            else parsed.wildcard_imports
+        )
+        for pkg in candidate_pkgs:
+            hit = self._resolve_in_package(
+                pkg, head, sep, rest, cleaned, parsed, ctx, java_symtab, source_is_test
+            )
+            if hit:
+                return hit
 
-        # 5. wildcard package imports
-        for pkg in parsed.wildcard_imports:
-            for member_fqn in sorted(ctx.index.get_namespace_members("java", pkg, head)):
-                cand = f"{member_fqn}{sep}{rest}" if sep else member_fqn
-                if cand in java_symtab and self._is_allowed_target(cand, source_is_test, ctx):
-                    return cand
-            pkg_cand = f"{pkg}.{cleaned}"
-            if pkg_cand in java_symtab and self._is_allowed_target(pkg_cand, source_is_test, ctx):
-                return pkg_cand
-            alias_hit = self._lookup_alias(pkg_cand, parsed, ctx, source_is_test)
-            if alias_hit:
-                return alias_hit
-
-        # 6. fully qualified name
+        # 5. fully qualified name
         if cleaned in java_symtab and self._is_allowed_target(cleaned, source_is_test, ctx):
             return cleaned
         return None
@@ -340,6 +408,8 @@ class JavaLinkStrategy(LanguageLinkStrategy):
         source_fqn: str,
         ctx: LinkContext,
         source_is_test: bool,
+        emit_edges: bool = True,
+        stop_at_fqn: str | None = None,
     ) -> str | None:
         field_name: str | None = None
         is_getter = False
@@ -357,6 +427,8 @@ class JavaLinkStrategy(LanguageLinkStrategy):
             return None
 
         for cls_fqn in self._iter_type_ancestors(recv_fqn, ctx, source_is_test):
+            if stop_at_fqn is not None and cls_fqn == stop_at_fqn:
+                break
             found = self._lookup_entity(cls_fqn, ctx)
             if not found:
                 continue
@@ -371,10 +443,12 @@ class JavaLinkStrategy(LanguageLinkStrategy):
             field_fqn = f"{cls_fqn}.{field_name}#field"
             if not self._is_allowed_target(field_fqn, source_is_test, ctx):
                 field_fqn = f"{cls_fqn}.{field_name}"
-            if self._is_allowed_target(field_fqn, source_is_test, ctx):
-                ctx.add_entity_edge_fn(source_fqn, field_fqn, EdgeType.REFERENCES)
-            else:
-                ctx.add_entity_edge_fn(source_fqn, cls_fqn, EdgeType.REFERENCES)
+            has_target = self._is_allowed_target(field_fqn, source_is_test, ctx)
+            if not has_target and field_name not in cls_ent.field_types:
+                continue
+            if emit_edges:
+                target = field_fqn if has_target else cls_fqn
+                ctx.add_entity_edge_fn(source_fqn, target, EdgeType.REFERENCES)
 
             if is_getter and field_name in cls_ent.field_types:
                 return self.resolve_type(
@@ -434,6 +508,57 @@ class JavaLinkStrategy(LanguageLinkStrategy):
             depth=depth + 1,
         )
 
+    def _resolve_field_in_ancestors(
+        self,
+        start_fqn: str,
+        field_name: str,
+        ctx: LinkContext,
+        source_is_test: bool,
+    ) -> str | None:
+        for cls_fqn in self._iter_type_ancestors(start_fqn, ctx, source_is_test, include_self=True):
+            found = self._lookup_entity(cls_fqn, ctx)
+            if not found:
+                continue
+            h_ent, h_parsed = found
+            if field_name in h_ent.field_types:
+                return self.resolve_type(
+                    h_ent.field_types[field_name],
+                    h_parsed,
+                    ctx,
+                    owner_fqn=cls_fqn,
+                    source_is_test=source_is_test,
+                )
+        return None
+
+    def _resolve_receiver_with_wrap(
+        self,
+        recv: str,
+        ent: RawEntity,
+        owner_ent: RawEntity | None,
+        parsed: FileParseResult,
+        ctx: LinkContext,
+        source_is_test: bool,
+        depth: int = 0,
+    ) -> tuple[str | None, str | None]:
+        owner_fqn = owner_ent.fqn if owner_ent else None
+        name = recv[5:] if recv.startswith("this.") else recv
+        if name and "." not in name and name in ent.var_types:
+            vtype = ent.var_types[name]
+            if vtype.startswith("__wrap__:"):
+                _, _, payload = vtype.partition(":")
+                base_raw, _, inner_raw = payload.partition("|")
+                base_fqn = self.resolve_type(
+                    base_raw, parsed, ctx, owner_fqn=owner_fqn, source_is_test=source_is_test
+                )
+                inner_fqn = self.resolve_type(
+                    inner_raw, parsed, ctx, owner_fqn=owner_fqn, source_is_test=source_is_test
+                )
+                return base_fqn, inner_fqn
+        direct = self._resolve_receiver_type(
+            recv, ent, owner_ent, parsed, ctx, source_is_test, depth
+        )
+        return direct, None
+
     def _resolve_receiver_type(
         self,
         recv: str,
@@ -464,17 +589,21 @@ class JavaLinkStrategy(LanguageLinkStrategy):
                     return self._resolve_ret_hint(
                         vtype, ent, owner_ent, parsed, ctx, source_is_test, depth
                     )
+                if vtype.startswith("__wrap__:"):
+                    _, _, payload = vtype.partition(":")
+                    base_raw = payload.partition("|")[0]
+                    return self.resolve_type(
+                        base_raw, parsed, ctx, owner_fqn=owner_fqn, source_is_test=source_is_test
+                    )
                 return self.resolve_type(
                     vtype, parsed, ctx, owner_fqn=owner_fqn, source_is_test=source_is_test
                 )
-            if owner_ent and name in owner_ent.field_types:
-                return self.resolve_type(
-                    owner_ent.field_types[name],
-                    parsed,
-                    ctx,
-                    owner_fqn=owner_fqn,
-                    source_is_test=source_is_test,
+            if owner_ent is not None:
+                field_hit = self._resolve_field_in_ancestors(
+                    owner_ent.fqn, name, ctx, source_is_test
                 )
+                if field_hit:
+                    return field_hit
             return self.resolve_type(
                 name, parsed, ctx, owner_fqn=owner_fqn, source_is_test=source_is_test
             )
@@ -491,21 +620,10 @@ class JavaLinkStrategy(LanguageLinkStrategy):
         )
         if head_type:
             for seg in tail.split("."):
-                found = self._lookup_entity(head_type, ctx)
-                if not found:
-                    return None
-                h_ent, h_parsed = found
-                if seg in h_ent.field_types:
-                    head_type = self.resolve_type(
-                        h_ent.field_types[seg],
-                        h_parsed,
-                        ctx,
-                        owner_fqn=head_type,
-                        source_is_test=source_is_test,
-                    )
-                    if not head_type:
-                        return None
-                else:
+                head_type = self._resolve_field_in_ancestors(
+                    head_type, seg, ctx, source_is_test
+                )
+                if not head_type:
                     return None
             return head_type
         return None
@@ -521,14 +639,14 @@ class JavaLinkStrategy(LanguageLinkStrategy):
         ctx: LinkContext,
         source_is_test: bool,
         emit_edges: bool,
-    ) -> str | None:
+    ) -> tuple[str | None, str | None]:
         if raw_name == "$init":
             ctor_fqn = self._resolve_method_on_type(
                 recv_fqn, "$init", arity, arg_types, ctx, source_is_test, walk_bases=False
             )
             if emit_edges:
                 ctx.add_entity_edge_fn(source_fqn, ctor_fqn or recv_fqn, EdgeType.CALLS)
-            return recv_fqn
+            return recv_fqn, None
 
         target_method = self._resolve_method_on_type(
             recv_fqn, raw_name, arity, arg_types, ctx, source_is_test, walk_bases=True
@@ -537,37 +655,81 @@ class JavaLinkStrategy(LanguageLinkStrategy):
             if emit_edges:
                 ctx.add_entity_edge_fn(source_fqn, target_method, EdgeType.CALLS)
             found = self._lookup_entity(target_method, ctx)
-            if found and found[0].return_type:
+            if emit_edges and found and found[0].parent_fqn != recv_fqn:
+                self._try_lombok_accessor(
+                    recv_fqn,
+                    raw_name,
+                    arity,
+                    source_fqn,
+                    ctx,
+                    source_is_test,
+                    emit_edges=True,
+                    stop_at_fqn=found[0].parent_fqn,
+                )
+            if found:
                 m_ent, m_parsed = found
                 m_owner = m_ent.parent_fqn
-                return self.resolve_type(
-                    m_ent.return_type or "",
-                    m_parsed,
-                    ctx,
-                    owner_fqn=m_owner,
-                    source_is_test=source_is_test,
+                ret_fqn = (
+                    self.resolve_type(
+                        m_ent.return_type,
+                        m_parsed,
+                        ctx,
+                        owner_fqn=m_owner,
+                        source_is_test=source_is_test,
+                    )
+                    if m_ent.return_type
+                    else None
                 )
-            return None
+                inner_fqn = (
+                    self.resolve_type(
+                        m_ent.inner_return_type,
+                        m_parsed,
+                        ctx,
+                        owner_fqn=m_owner,
+                        source_is_test=source_is_test,
+                    )
+                    if m_ent.inner_return_type
+                    else None
+                )
+                return ret_fqn, inner_fqn
+            return None, None
 
-        # lombok @Builder and Immutables builder/of/copyOf
+        # java record accessor, lombok @Builder, Immutables builder/of/copyOf
         found_cls = self._lookup_entity(recv_fqn, ctx)
+        if (
+            found_cls
+            and arity in (0, -1)
+            and raw_name in found_cls[0].parameters
+            and raw_name in found_cls[0].field_types
+        ):
+            if emit_edges:
+                ctx.add_entity_edge_fn(source_fqn, recv_fqn, EdgeType.CALLS)
+            cls_ent, cls_parsed = found_cls
+            comp_fqn = self.resolve_type(
+                cls_ent.field_types[raw_name],
+                cls_parsed,
+                ctx,
+                owner_fqn=recv_fqn,
+                source_is_test=source_is_test,
+            )
+            return comp_fqn, None
+
         if raw_name == "builder" and found_cls and has_lombok_builder(found_cls[0].annotations):
             if emit_edges:
                 ctx.add_entity_edge_fn(source_fqn, recv_fqn, EdgeType.CALLS)
-            return recv_fqn
+            return recv_fqn, None
         if raw_receiver and (
             raw_receiver.rsplit(".", 1)[-1].startswith("Immutable")
             and raw_name in ("builder", "of", "copyOf")
         ):
             if emit_edges:
                 ctx.add_entity_edge_fn(source_fqn, recv_fqn, EdgeType.CALLS)
-            return recv_fqn
+            return recv_fqn, None
 
-        if emit_edges:
-            return self._try_lombok_accessor(
-                recv_fqn, raw_name, arity, source_fqn, ctx, source_is_test
-            )
-        return None
+        lombok_ret = self._try_lombok_accessor(
+            recv_fqn, raw_name, arity, source_fqn, ctx, source_is_test, emit_edges=emit_edges
+        )
+        return lombok_ret, None
 
     def _resolve_call_site(
         self,
@@ -581,24 +743,33 @@ class JavaLinkStrategy(LanguageLinkStrategy):
         depth: int = 0,
     ) -> str | None:
         curr_type: str | None = None
+        curr_inner: str | None = None
 
         if cs.receiver_var is not None:
-            recv_fqn = self._resolve_receiver_type(
+            recv_fqn, recv_inner = self._resolve_receiver_with_wrap(
                 cs.receiver_var, ent, owner_ent, parsed, ctx, source_is_test, depth
             )
-            if not recv_fqn:
+            if recv_fqn:
+                curr_type, curr_inner = self._dispatch_step(
+                    recv_fqn,
+                    cs.raw_name,
+                    cs.arity,
+                    cs.arg_types,
+                    cs.receiver_var,
+                    ent.fqn,
+                    ctx,
+                    source_is_test,
+                    emit_edges,
+                )
+            elif recv_inner:
+                if cs.raw_name in _WRAPPER_UNWRAP_METHODS:
+                    curr_type, curr_inner = recv_inner, None
+                elif cs.raw_name in _WRAPPER_CHAIN_PASS:
+                    curr_type, curr_inner = None, recv_inner
+                else:
+                    return None
+            else:
                 return None
-            curr_type = self._dispatch_step(
-                recv_fqn,
-                cs.raw_name,
-                cs.arity,
-                cs.arg_types,
-                cs.receiver_var,
-                ent.fqn,
-                ctx,
-                source_is_test,
-                emit_edges,
-            )
         else:
             # 1. explicit static import
             static_target = parsed.static_imports.get(cs.raw_name)
@@ -606,7 +777,7 @@ class JavaLinkStrategy(LanguageLinkStrategy):
                 cls_name = static_target.rsplit(".", 1)[0]
                 cls_fqn = self.resolve_type(cls_name, parsed, ctx, source_is_test=source_is_test)
                 if cls_fqn:
-                    curr_type = self._dispatch_step(
+                    curr_type, curr_inner = self._dispatch_step(
                         cls_fqn,
                         cs.raw_name,
                         cs.arity,
@@ -621,7 +792,7 @@ class JavaLinkStrategy(LanguageLinkStrategy):
                         return curr_type
 
             # 2. wildcard static imports
-            if curr_type is None:
+            if curr_type is None and curr_inner is None:
                 for cls_name in parsed.static_wildcards:
                     cls_fqn = self.resolve_type(
                         cls_name, parsed, ctx, source_is_test=source_is_test
@@ -632,7 +803,7 @@ class JavaLinkStrategy(LanguageLinkStrategy):
                         cls_fqn, cs.raw_name, cs.arity, cs.arg_types, ctx, source_is_test
                     )
                     if m_fqn:
-                        curr_type = self._dispatch_step(
+                        curr_type, curr_inner = self._dispatch_step(
                             cls_fqn,
                             cs.raw_name,
                             cs.arity,
@@ -646,8 +817,8 @@ class JavaLinkStrategy(LanguageLinkStrategy):
                         break
 
             # 3. same-class or inherited method
-            if curr_type is None and owner_ent is not None:
-                curr_type = self._dispatch_step(
+            if curr_type is None and curr_inner is None and owner_ent is not None:
+                curr_type, curr_inner = self._dispatch_step(
                     owner_ent.fqn,
                     cs.raw_name,
                     cs.arity,
@@ -660,19 +831,27 @@ class JavaLinkStrategy(LanguageLinkStrategy):
                 )
 
         for step_name, step_arity in cs.chain[:_MAX_CHAIN_HOPS]:
-            if not curr_type:
+            if curr_type:
+                curr_type, curr_inner = self._dispatch_step(
+                    curr_type,
+                    step_name,
+                    step_arity,
+                    [],
+                    None,
+                    ent.fqn,
+                    ctx,
+                    source_is_test,
+                    emit_edges,
+                )
+            elif curr_inner:
+                if step_name in _WRAPPER_UNWRAP_METHODS:
+                    curr_type, curr_inner = curr_inner, None
+                elif step_name in _WRAPPER_CHAIN_PASS:
+                    continue
+                else:
+                    break
+            else:
                 break
-            curr_type = self._dispatch_step(
-                curr_type,
-                step_name,
-                step_arity,
-                [],
-                None,
-                ent.fqn,
-                ctx,
-                source_is_test,
-                emit_edges,
-            )
         return curr_type
 
     def _link_override_edges(
@@ -734,5 +913,10 @@ class JavaLinkStrategy(LanguageLinkStrategy):
         if owner_ent is not None:
             self._link_override_edges(ent, owner_ent, ctx, source_is_test)
 
+        call_owner = owner_ent or (
+            ent
+            if ent.kind in {NodeType.CLASS.value, NodeType.SERVICE.value, NodeType.MODULE.value}
+            else None
+        )
         for cs in ent.call_sites:
-            self._resolve_call_site(cs, ent, owner_ent, parsed, ctx, source_is_test)
+            self._resolve_call_site(cs, ent, call_owner, parsed, ctx, source_is_test)

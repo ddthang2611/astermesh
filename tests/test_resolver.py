@@ -332,3 +332,71 @@ def test_vendor_js_minified_swagger_and_e2e_filters(tmp_path: Path) -> None:
     assert graph.has_node("waltz-ng.src.main.boot")
     assert not graph.has_edge("waltz-ng.src.main.boot", "waltz-e2e.specs.flow.e2eHelper")
 
+
+# tsconfig references, extends, monorepo packages, dist->src
+def test_resolver_tsconfig_references_extends_and_monorepo_packages(tmp_path: Path) -> None:
+    # arrange: vite/vue style solution tsconfig with references + extends + monorepo packages
+    ui_dir = tmp_path / "ui"
+    (ui_dir / "src" / "stores").mkdir(parents=True)
+    (ui_dir / "uc-src" / "views").mkdir(parents=True)
+    pkg_comp = ui_dir / "packages" / "components"
+    pkg_edit = ui_dir / "packages" / "editor"
+    (pkg_comp / "src").mkdir(parents=True)
+    (pkg_edit / "src").mkdir(parents=True)
+
+    (ui_dir / "tsconfig.base.json").write_text(
+        '{"compilerOptions": {"paths": {"@base/*": ["./src/*"]}}}',
+        encoding="utf-8",
+    )
+    (ui_dir / "tsconfig.app.json").write_text(
+        """{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["./src/*"],
+      "@uc/*": ["./uc-src/*"],
+      "@halo-dev/components": ["./packages/components/dist/index"]
+    }
+  }
+}""",
+        encoding="utf-8",
+    )
+    (ui_dir / "tsconfig.json").write_text(
+        '{"files": [], "references": [{"path": "./tsconfig.app.json"}]}',
+        encoding="utf-8",
+    )
+    (pkg_comp / "package.json").write_text(
+        '{"name": "@halo-dev/components", "main": "./dist/index.es.js"}',
+        encoding="utf-8",
+    )
+    (pkg_comp / "src" / "index.ts").write_text("export const VButton = {};\n", encoding="utf-8")
+    (pkg_edit / "package.json").write_text(
+        '{"name": "@halo-dev/richtext-editor", "exports": {".": {"import": "./dist/index.js"}}}',
+        encoding="utf-8",
+    )
+    (pkg_edit / "src" / "index.ts").write_text("export const Editor = {};\n", encoding="utf-8")
+    (ui_dir / "src" / "stores" / "auth.ts").write_text("export const auth = 1;\n", encoding="utf-8")
+    (ui_dir / "uc-src" / "views" / "Home.vue").write_text("<script setup/>\n", encoding="utf-8")
+
+    resolver = ModuleResolver(tmp_path)
+
+    # act & assert
+    assert resolver.resolve("ui/uc-src/views/Home.vue", "@/stores/auth")[0] == (
+        "ui/src/stores/auth.ts"
+    )
+    assert resolver.resolve("ui/src/stores/auth.ts", "@uc/views/Home")[0] == (
+        "ui/uc-src/views/Home.vue"
+    )
+    assert resolver.resolve("ui/src/stores/auth.ts", "@base/stores/auth")[0] == (
+        "ui/src/stores/auth.ts"
+    )
+    assert resolver.resolve("ui/src/stores/auth.ts", "@halo-dev/components")[0] == (
+        "ui/packages/components/src/index.ts"
+    )
+    assert resolver.resolve("ui/packages/editor/src/index.ts", "@halo-dev/components")[0] == (
+        "ui/packages/components/src/index.ts"
+    )
+    assert resolver.resolve("ui/src/stores/auth.ts", "@halo-dev/richtext-editor")[0] == (
+        "ui/packages/editor/src/index.ts"
+    )
+

@@ -573,3 +573,232 @@ public class Dto {
     assert "clientId#field:v@4" in wire
     assert "clientId:f@10-12" in wire
 
+
+# lombok inherited getter, record accessor, generic unwrap, field init
+def test_java_lombok_superclass_record_reactive_and_initializers(tmp_path: Path) -> None:
+    # arrange
+    pkg_dir = tmp_path / "src" / "main" / "java" / "com" / "halo"
+    pkg_dir.mkdir(parents=True)
+
+    (pkg_dir / "MetadataOperator.java").write_text(
+        """package com.halo;
+
+public class MetadataOperator {
+    public String getName() { return "meta"; }
+}
+""",
+        encoding="utf-8",
+    )
+    (pkg_dir / "AbstractExtension.java").write_text(
+        """package com.halo;
+
+import lombok.Data;
+
+@Data
+public class AbstractExtension {
+    private MetadataOperator metadata;
+    protected MetadataOperator helper = new MetadataOperator();
+}
+""",
+        encoding="utf-8",
+    )
+    (pkg_dir / "Post.java").write_text(
+        """package com.halo;
+
+import lombok.Data;
+
+@Data
+public class Post extends AbstractExtension {
+    private String title;
+    public void publish() {}
+}
+""",
+        encoding="utf-8",
+    )
+    (pkg_dir / "PostEnvelope.java").write_text(
+        """package com.halo;
+
+public record PostEnvelope(Post post) {}
+""",
+        encoding="utf-8",
+    )
+    (pkg_dir / "PostRepo.java").write_text(
+        """package com.halo;
+
+import java.util.Optional;
+import reactor.core.publisher.Mono;
+
+public class PostRepo {
+    public Mono<Post> fetchPost() { return Mono.empty(); }
+    public Optional<Post> findOptional() { return Optional.empty(); }
+}
+""",
+        encoding="utf-8",
+    )
+    (pkg_dir / "BootHelper.java").write_text(
+        """package com.halo;
+
+public class BootHelper {
+    public static void init() {}
+}
+""",
+        encoding="utf-8",
+    )
+    (pkg_dir / "PostService.java").write_text(
+        """package com.halo;
+
+import java.util.Optional;
+
+public class PostService extends AbstractExtension {
+    private final PostRepo repo = new PostRepo();
+    static {
+        BootHelper.init();
+    }
+
+        public void handleLombokAndField(Post post) {
+            post.getMetadata().getName();
+            helper.getName();
+        }
+
+        public void handleRecord(PostEnvelope env) {
+            env.post().publish();
+        }
+
+        public void handleReactive() {
+            repo.fetchPost().map(p -> p).block().publish();
+        }
+
+        public void handleOptional() {
+            Optional<Post> opt = repo.findOptional();
+            opt.orElseThrow().publish();
+        }
+
+        public void handleCast(Object raw) {
+            ((Post) raw).publish();
+        }
+}
+""",
+        encoding="utf-8",
+    )
+
+    # act
+    graph = GraphBuilder(tmp_path).build_full()
+
+    # assert: P0-2 superclass Lombok getter REFERENCES and chained getName()
+    assert EdgeType.REFERENCES.value in _edge_types(
+        graph, "com.halo.PostService.handleLombokAndField", "com.halo.AbstractExtension.metadata"
+    )
+    assert EdgeType.CALLS.value in _edge_types(
+        graph, "com.halo.PostService.handleLombokAndField", "com.halo.MetadataOperator.getName"
+    )
+    # assert: record component accessor + reactive/optional unwrap + cast + field/static init
+    assert EdgeType.CALLS.value in _edge_types(
+        graph, "com.halo.PostService.handleRecord", "com.halo.PostEnvelope"
+    )
+    assert EdgeType.CALLS.value in _edge_types(
+        graph, "com.halo.PostService.handleRecord", "com.halo.Post.publish"
+    )
+    assert EdgeType.CALLS.value in _edge_types(
+        graph, "com.halo.PostService.handleReactive", "com.halo.Post.publish"
+    )
+    assert EdgeType.CALLS.value in _edge_types(
+        graph, "com.halo.PostService.handleOptional", "com.halo.Post.publish"
+    )
+    assert EdgeType.CALLS.value in _edge_types(
+        graph, "com.halo.PostService.handleCast", "com.halo.Post.publish"
+    )
+    assert EdgeType.CALLS.value in _edge_types(
+        graph, "com.halo.PostService", "com.halo.PostRepo"
+    )
+    assert EdgeType.CALLS.value in _edge_types(
+        graph, "com.halo.PostService", "com.halo.BootHelper.init"
+    )
+
+
+# interface method shadowed by concrete @Data superclass field
+def test_java_lombok_superclass_implements_interface_getter(tmp_path: Path) -> None:
+    # arrange
+    pkg_dir = tmp_path / "src" / "main" / "java" / "com" / "halo"
+    pkg_dir.mkdir(parents=True)
+
+    (pkg_dir / "ExtensionOperator.java").write_text(
+        """package com.halo;
+
+public interface ExtensionOperator {
+    Metadata getMetadata();
+    String getApiVersion();
+}
+""",
+        encoding="utf-8",
+    )
+    (pkg_dir / "Metadata.java").write_text(
+        """package com.halo;
+
+public class Metadata {
+    private String name;
+    public String getName() { return name; }
+}
+""",
+        encoding="utf-8",
+    )
+    (pkg_dir / "AbstractExt.java").write_text(
+        """package com.halo;
+
+import lombok.Data;
+
+@Data
+public abstract class AbstractExt implements ExtensionOperator {
+    private Metadata metadata;
+    private String apiVersion;
+
+    @Override
+    public String getApiVersion() {
+        return this.apiVersion;
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    (pkg_dir / "Article.java").write_text(
+        """package com.halo;
+
+import lombok.Data;
+import lombok.EqualsAndHashCode;
+
+@Data
+@EqualsAndHashCode(callSuper = true)
+public class Article extends AbstractExt {
+    private String slug;
+}
+""",
+        encoding="utf-8",
+    )
+    (pkg_dir / "ArticleReader.java").write_text(
+        """package com.halo;
+
+public class ArticleReader {
+    public String read(Article article) {
+        return article.getMetadata().getName() + ":" + article.getApiVersion();
+    }
+}
+""",
+        encoding="utf-8",
+    )
+
+    # act
+    graph = GraphBuilder(tmp_path).build_full()
+
+    # assert: calls go to interface + Lombok field REFERENCES linked, explicit override unpolluted
+    assert EdgeType.CALLS.value in _edge_types(
+        graph, "com.halo.ArticleReader.read", "com.halo.ExtensionOperator.getMetadata"
+    )
+    assert EdgeType.REFERENCES.value in _edge_types(
+        graph, "com.halo.ArticleReader.read", "com.halo.AbstractExt.metadata"
+    )
+    assert EdgeType.CALLS.value in _edge_types(
+        graph, "com.halo.ArticleReader.read", "com.halo.AbstractExt.getApiVersion"
+    )
+    assert EdgeType.REFERENCES.value not in _edge_types(
+        graph, "com.halo.ArticleReader.read", "com.halo.AbstractExt.apiVersion"
+    )
+

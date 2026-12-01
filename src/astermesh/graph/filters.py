@@ -88,7 +88,7 @@ TEST_DATA_DIRS = frozenset({
 })
 
 _TEST_FILE_RE = re.compile(
-    r"(^|/)(test_[^/]+\.py|[^/]+_test\.py|conftest\.py|[^/]+\.(test|spec)\.[cm]?[jt]sx?)$"
+    r"(^|/)(test_[^/]+\.py|[^/]+_test\.py|conftest\.py|[^/]+\.(test|spec|stories)\.[cm]?[jt]sx?)$"
 )
 
 
@@ -210,37 +210,117 @@ def load_gitignore_patterns(root_path: Path) -> list[str]:
     return patterns
 
 
+def _compile_glob_re(pattern: str) -> re.Pattern[str]:
+    return re.compile(fnmatch.translate(pattern))
+
+
+# precompiled exclude pattern matcher
+class CompiledExcludeMatcher:
+    """Precompiled O(1)/regex exclude matcher."""
+
+    def __init__(self, patterns: Sequence[str]) -> None:
+        self._empty = True
+        self._exact_any: set[str] = set()
+        self._exact_dir: set[str] = set()
+        self._seg_any_res: list[re.Pattern[str]] = []
+        self._seg_dir_res: list[re.Pattern[str]] = []
+        self._prefix_any: list[str] = []
+        self._prefix_dir: list[str] = []
+        self._path_any_res: list[re.Pattern[str]] = []
+        self._path_dir_res: list[re.Pattern[str]] = []
+
+        for raw in patterns:
+            pat = raw.strip().replace("\\", "/").lstrip("/")
+            if not pat:
+                continue
+            dir_only = pat.endswith("/")
+            pat = pat.rstrip("/")
+            if not pat:
+                continue
+            self._empty = False
+            has_glob = any(ch in pat for ch in ("*", "?", "["))
+            if pat.endswith("/**"):
+                base = pat[:-3]
+                if not any(ch in base for ch in ("*", "?", "[")):
+                    self._prefix_any.append(base)
+                else:
+                    self._path_any_res.append(_compile_glob_re(pat))
+                continue
+            if "/" not in pat:
+                if not has_glob:
+                    (self._exact_dir if dir_only else self._exact_any).add(pat)
+                else:
+                    (self._seg_dir_res if dir_only else self._seg_any_res).append(
+                        _compile_glob_re(pat)
+                    )
+                continue
+            if dir_only:
+                if not has_glob:
+                    self._prefix_dir.append(pat)
+                else:
+                    self._path_dir_res.append(_compile_glob_re(pat))
+            elif not has_glob:
+                self._prefix_any.append(pat)
+            else:
+                self._path_any_res.append(_compile_glob_re(pat))
+
+        self._exact_any_fs = frozenset(self._exact_any)
+        self._exact_dir_fs = frozenset(self._exact_dir)
+        self._prefix_any_t = tuple(self._prefix_any)
+        self._prefix_dir_t = tuple(self._prefix_dir)
+
+    def matches(self, rel_posix: str, is_dir: bool = False) -> bool:
+        """Check whether relative POSIX path matches any compiled rule."""
+        if self._empty:
+            return False
+        rel = rel_posix.replace("\\", "/").strip("/")
+        if not rel or rel == ".":
+            return False
+
+        for base in self._prefix_any_t:
+            if rel == base or rel.startswith(f"{base}/"):
+                return True
+        for rx in self._path_any_res:
+            if rx.match(rel):
+                return True
+
+        parts = rel.split("/")
+        if self._exact_any_fs and any(seg in self._exact_any_fs for seg in parts):
+            return True
+        if self._seg_any_res:
+            for seg in parts:
+                if any(rx.match(seg) for rx in self._seg_any_res):
+                    return True
+
+        dir_segs = parts if is_dir else parts[:-1]
+        if self._exact_dir_fs and any(seg in self._exact_dir_fs for seg in dir_segs):
+            return True
+        if self._seg_dir_res:
+            for seg in dir_segs:
+                if any(rx.match(seg) for rx in self._seg_dir_res):
+                    return True
+
+        if self._prefix_dir_t:
+            for pdir in self._prefix_dir_t:
+                if rel == pdir or rel.startswith(f"{pdir}/"):
+                    return True
+        if self._path_dir_res:
+            prefixes = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+            for rx in self._path_dir_res:
+                if any(rx.match(p) for p in prefixes):
+                    return True
+        return False
+
+
+@lru_cache(maxsize=64)
+def _cached_matcher(patterns: tuple[str, ...]) -> CompiledExcludeMatcher:
+    return CompiledExcludeMatcher(patterns)
+
+
 def matches_exclude_patterns(
     rel_posix: str, patterns: Sequence[str], is_dir: bool = False
 ) -> bool:
     """Match workspace-relative path against glob and prefix patterns."""
-    rel = rel_posix.replace("\\", "/").strip("/")
-    if not rel or rel == ".":
+    if not patterns:
         return False
-    parts = rel.split("/")
-
-    for raw in patterns:
-        pat = raw.strip().replace("\\", "/").lstrip("/")
-        if not pat:
-            continue
-        dir_only = pat.endswith("/")
-        pat = pat.rstrip("/")
-        if not pat:
-            continue
-        if pat.endswith("/**"):
-            base = pat[:-3]
-            if rel == base or rel.startswith(f"{base}/") or fnmatch.fnmatch(rel, pat):
-                return True
-            continue
-        if "/" not in pat:
-            segs = parts[:-1] if (dir_only and not is_dir) else parts
-            if any(fnmatch.fnmatch(seg, pat) for seg in segs):
-                return True
-            continue
-        if dir_only:
-            prefixes = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
-            if any(p == pat or fnmatch.fnmatch(p, pat) for p in prefixes):
-                return True
-        elif rel == pat or rel.startswith(f"{pat}/") or fnmatch.fnmatch(rel, pat):
-            return True
-    return False
+    return _cached_matcher(tuple(patterns)).matches(rel_posix, is_dir=is_dir)

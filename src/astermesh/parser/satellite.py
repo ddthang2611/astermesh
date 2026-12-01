@@ -128,11 +128,17 @@ class SatelliteParser:
             return True
         return fname_lower.startswith("application") and fname_lower.endswith((".yml", ".yaml"))
 
-    def parse_file(self, file_path: Path, root_path: Path) -> FileParseResult | None:
+    def parse_file(
+        self, file_path: Path, root_path: Path, rel_path: str | None = None
+    ) -> FileParseResult | None:
         if not self.supports(file_path):
             return None
 
-        rel_path = file_path.resolve().relative_to(root_path.resolve()).as_posix()
+        rel_path = (
+            rel_path
+            if rel_path is not None
+            else file_path.resolve().relative_to(root_path.resolve()).as_posix()
+        )
         ext = file_path.suffix.lower()
         fname = file_path.name.lower()
         is_capped_ext = ext in _CAPPED_CONFIG_EXTS

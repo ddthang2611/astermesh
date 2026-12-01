@@ -10,12 +10,12 @@ from astermesh.graph.filters import (
     IGNORE_DIRS,
     IGNORED_FILE_SUFFIXES,
     TEST_DATA_DIRS,
+    CompiledExcludeMatcher,
     is_ignored_dir,
     is_ignored_file,
     is_saved_webpage_dir,
     is_test_path,
     load_gitignore_patterns,
-    matches_exclude_patterns,
 )
 from astermesh.graph.linker import RelationLinker
 from astermesh.graph.model import EdgeType, EntityNode, NodeType
@@ -54,6 +54,7 @@ class GraphBuilder:
         if respect_gitignore:
             patterns.extend(load_gitignore_patterns(self.root_path))
         self.exclude_patterns: tuple[str, ...] = tuple(patterns)
+        self._exclude_matcher = CompiledExcludeMatcher(self.exclude_patterns)
         self.respect_gitignore = respect_gitignore
         self.registry: LanguageRegistry = registry or default_registry()
         self.graph = nx.MultiDiGraph()
@@ -73,7 +74,7 @@ class GraphBuilder:
     def is_excluded(self, rel_posix: str, is_dir: bool = False) -> bool:
         if not self.exclude_patterns:
             return False
-        return matches_exclude_patterns(rel_posix, self.exclude_patterns, is_dir=is_dir)
+        return self._exclude_matcher.matches(rel_posix, is_dir=is_dir)
 
     @property
     def _suffix_table(self) -> dict[str, set[str]]:
@@ -101,18 +102,29 @@ class GraphBuilder:
 
     def _prune_link_payloads(self) -> None:
         for parsed in self._index.parsed_files.values():
-            if parsed.language != "java":
-                continue
-            for ent in parsed.entities:
-                if ent.call_sites:
-                    ent.call_sites.clear()
-                if ent.var_types:
-                    ent.var_types.clear()
-                if ent.local_names:
-                    ent.local_names.clear()
-                if ent.calls:
-                    ent.calls.clear()
-            parsed.link_pruned = True
+            lang = parsed.language
+            if lang == "java":
+                for ent in parsed.entities:
+                    if ent.call_sites:
+                        ent.call_sites.clear()
+                    if ent.var_types:
+                        ent.var_types.clear()
+                    if ent.local_names:
+                        ent.local_names.clear()
+                    if ent.calls:
+                        ent.calls.clear()
+                parsed.link_pruned = True
+            elif lang in ("python", "typescript", "javascript", "vue", "svelte"):
+                for ent in parsed.entities:
+                    if ent.calls:
+                        ent.calls.clear()
+                    if ent.references:
+                        ent.references.clear()
+                    if ent.renders:
+                        ent.renders.clear()
+                    if ent.local_names:
+                        ent.local_names.clear()
+                parsed.link_pruned = True
 
     # pass 1: scan directories and register symbols
     def _scan_filesystem(self) -> None:
@@ -125,9 +137,13 @@ class GraphBuilder:
         self.graph.add_node(".", **root_node.to_dict())
         plugin_ignores = self.registry.all_ignore_dirs()
 
+        root_len = len(str(self.root_path))
         for dirpath, dirnames, filenames in os.walk(self.root_path):
             curr_dir = Path(dirpath)
-            rel_dir = curr_dir.relative_to(self.root_path).as_posix()
+            if curr_dir == self.root_path:
+                rel_dir = "."
+            else:
+                rel_dir = dirpath[root_len:].replace(os.sep, "/").lstrip("/") or "."
             sibling_lower = {f.lower() for f in filenames}
             kept_dirs: list[str] = []
             for d in dirnames:
@@ -144,7 +160,7 @@ class GraphBuilder:
             dirnames[:] = kept_dirs
 
             if rel_dir != ".":
-                parent_dir = curr_dir.parent.relative_to(self.root_path).as_posix()
+                parent_dir = rel_dir.rsplit("/", 1)[0] if "/" in rel_dir else "."
                 folder_node = EntityNode(
                     id=rel_dir,
                     name=curr_dir.name,
@@ -156,10 +172,11 @@ class GraphBuilder:
 
             for fname in filenames:
                 fpath = curr_dir / fname
-                if self._is_indexable(fpath):
-                    self._index_single_file(fpath, rel_dir)
+                rel_file = fname if rel_dir == "." else f"{rel_dir}/{fname}"
+                if self._is_indexable(fpath, rel_path=rel_file):
+                    self._index_single_file(fpath, rel_dir, rel_path=rel_file)
 
-    def _is_indexable(self, fpath: Path) -> bool:
+    def _is_indexable(self, fpath: Path, rel_path: str | None = None) -> bool:
         if is_ignored_file(fpath.name):
             return False
         plugin = self.registry.plugin_for_extension(fpath.suffix.lower())
@@ -167,10 +184,13 @@ class GraphBuilder:
             return False
         # reject external and internal duplicate symlinks
         try:
-            resolved = fpath.resolve()
-            rel = resolved.relative_to(self.root_path).as_posix()
-            if fpath.is_symlink() and resolved != fpath.parent.resolve() / fpath.name:
-                return False
+            if fpath.is_symlink() or rel_path is None:
+                resolved = fpath.resolve()
+                rel = resolved.relative_to(self.root_path).as_posix()
+                if fpath.is_symlink() and resolved != fpath.parent.resolve() / fpath.name:
+                    return False
+            else:
+                rel = rel_path
         except (OSError, ValueError):
             return False
         if self.is_excluded(rel, is_dir=False):
@@ -215,12 +235,16 @@ class GraphBuilder:
                 if target in fqn_remap:
                     parsed.type_aliases[alias] = fqn_remap[target]
 
-    def _index_single_file(self, fpath: Path, parent_dir: str) -> str | None:
-        rel_file = fpath.relative_to(self.root_path).as_posix()
+    def _index_single_file(
+        self, fpath: Path, parent_dir: str, rel_path: str | None = None
+    ) -> str | None:
+        rel_file = (
+            rel_path if rel_path is not None else fpath.relative_to(self.root_path).as_posix()
+        )
         parsed = (
-            self.parser.parse_file(fpath, self.root_path)
+            self.parser.parse_file(fpath, self.root_path, rel_path=rel_file)
             if self.parser.supports(fpath.suffix.lower())
-            else self.satellite.parse_file(fpath, self.root_path)
+            else self.satellite.parse_file(fpath, self.root_path, rel_path=rel_file)
         )
         if not parsed:
             return None

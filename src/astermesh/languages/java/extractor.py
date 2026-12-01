@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -45,6 +46,17 @@ _SERVICE_ANNOTATIONS = frozenset({
 })
 _MODULE_ANNOTATIONS = frozenset({"Configuration", "SpringBootApplication"})
 _PROVIDE_ANNOTATIONS = frozenset({"Bean", "Provides"})
+_CONTAINER_WRAPPERS = frozenset({
+    "Mono",
+    "Flux",
+    "Optional",
+    "List",
+    "Collection",
+    "Set",
+    "Stream",
+    "CompletableFuture",
+    "ResponseEntity",
+})
 _ACN2_RESERVED_RE = re.compile(r"[,@:>^~&\s]+")
 _GENERIC_RE = re.compile(r"<[^<>]*>")
 
@@ -59,7 +71,47 @@ class _PendingMethod:
 
 
 def _node_text(node: Node, source_bytes: bytes) -> str:
-    return source_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+    text = source_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+    return sys.intern(text) if len(text) <= 64 else text
+
+
+def extract_inner_type(raw_type: str) -> str | None:
+    """Extract single generic argument from reactive/container wrapper."""
+    text = raw_type.strip()
+    lt = text.find("<")
+    gt = text.rfind(">")
+    if lt <= 0 or gt <= lt:
+        return None
+    outer = text[:lt].strip().rsplit(".", 1)[-1]
+    if outer not in _CONTAINER_WRAPPERS:
+        return None
+    inner = text[lt + 1 : gt].strip()
+    if not inner or inner == "?":
+        return None
+    depth = 0
+    for ch in inner:
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            return None
+    if inner.startswith("? extends "):
+        inner = inner[10:].strip()
+    elif inner.startswith("? super "):
+        inner = inner[8:].strip()
+    elif inner.startswith("?"):
+        return None
+    stripped = strip_type_base(inner)
+    return stripped or None
+
+
+def _encode_var_type(raw_decl: str) -> str:
+    base = strip_type_base(raw_decl)
+    inner = extract_inner_type(raw_decl)
+    if inner:
+        return f"__wrap__:{base}|{inner}"
+    return base
 
 
 def strip_type_base(raw_type: str) -> str:
@@ -315,8 +367,28 @@ def _build_invocation_chain(
             if tnode is not None:
                 receiver_var = strip_type_base(_node_text(tnode, source_bytes))
             extra_nodes.append(root_obj)
+        elif root_obj.type == "cast_expression":
+            tnode = root_obj.child_by_field_name("type")
+            if tnode is not None:
+                receiver_var = strip_type_base(_node_text(tnode, source_bytes))
+            extra_nodes.append(root_obj)
+        elif root_obj.type == "parenthesized_expression":
+            extra_nodes.append(root_obj)
+            inner = next((c for c in root_obj.children if c.is_named), None)
+            if inner is not None and inner.type == "cast_expression":
+                tnode = inner.child_by_field_name("type")
+                if tnode is not None:
+                    receiver_var = strip_type_base(_node_text(tnode, source_bytes))
+            elif inner is not None and inner.type == "object_creation_expression":
+                tnode = inner.child_by_field_name("type")
+                if tnode is not None:
+                    receiver_var = strip_type_base(_node_text(tnode, source_bytes))
+            elif inner is not None:
+                receiver_var = _node_text(inner, source_bytes).strip()
         else:
             receiver_var = _node_text(root_obj, source_bytes).strip()
+            if root_obj.type in ("ternary_expression", "conditional_expression", "array_access"):
+                extra_nodes.append(root_obj)
 
     cs = CallSite(
         raw_name=root_name,
@@ -341,7 +413,7 @@ def _collect_local_vars(
             type_node = node.child_by_field_name("type")
             if type_node is not None:
                 raw_decl = _node_text(type_node, source_bytes).strip()
-                for child in node.children:
+                for child in node.named_children:
                     if child.type != "variable_declarator":
                         continue
                     vname_node = child.child_by_field_name("name")
@@ -349,7 +421,7 @@ def _collect_local_vars(
                         continue
                     vname = _node_text(vname_node, source_bytes)
                     if raw_decl != "var":
-                        var_types[vname] = strip_type_base(raw_decl)
+                        var_types[vname] = _encode_var_type(raw_decl)
                     else:
                         val_node = child.child_by_field_name("value")
                         if val_node is not None and val_node.type == "object_creation_expression":
@@ -364,7 +436,8 @@ def _collect_local_vars(
             continue
         if node.type in _TYPE_DECL_NODES:
             continue
-        stack.extend(reversed(node.children))
+        if node.named_child_count:
+            stack.extend(reversed(node.named_children))
 
 
 def _collect_calls(
@@ -401,9 +474,7 @@ def _collect_calls(
                     )
                 )
             stack.extend(reversed(arg_nodes))
-            for child in node.children:
-                if child.type == "class_body":
-                    stack.append(child)
+            stack.extend(c for c in node.children if c.type == "class_body")
             continue
         if node.type == "method_reference":
             named = [c for c in node.children if c.is_named]
@@ -417,7 +488,8 @@ def _collect_calls(
                 if _node_text(node, source_bytes).endswith("::new"):
                     call_sites.append(CallSite(raw_name="$init", arity=-1, receiver_var=left_text))
             continue
-        stack.extend(reversed(node.children))
+        if node.named_child_count:
+            stack.extend(reversed(node.named_children))
 
 
 def _assign_overload_fqns(
@@ -450,6 +522,135 @@ def _assign_overload_fqns(
         result.entities.append(pm.ent)
         owner_methods.append(pm.ent)
     methods_by_owner[owner_fqn] = owner_methods
+
+
+def _extract_field_declaration(
+    member: Node,
+    source_bytes: bytes,
+    cls_ent: RawEntity,
+    cls_fqn: str,
+    ns: str,
+    result: FileParseResult,
+    cls_field_entities: list[RawEntity],
+    cls_uninit_finals: list[str],
+    cls_nonstatic: list[str],
+    cls_field_anns: dict[str, list[str]],
+) -> None:
+    f_anns, f_mods = _extract_modifiers(member, source_bytes)
+    ftype_node = member.child_by_field_name("type")
+    if ftype_node is None:
+        return
+    ftype = strip_type_base(_node_text(ftype_node, source_bytes))
+    for sub in member.children:
+        if sub.type != "variable_declarator":
+            continue
+        vname_node = sub.child_by_field_name("name")
+        if vname_node is None:
+            continue
+        fname = _node_text(vname_node, source_bytes)
+        val_node = sub.child_by_field_name("value")
+        has_init = val_node is not None
+        if val_node is not None:
+            _collect_calls(val_node, source_bytes, {}, cls_ent.field_types, cls_ent.call_sites)
+        cls_ent.field_types[fname] = ftype
+        cls_field_anns[fname] = f_anns
+        if "static" not in f_mods:
+            cls_nonstatic.append(ftype)
+            if "final" in f_mods and not has_init:
+                cls_uninit_finals.append(ftype)
+        f_ent = RawEntity(
+            name=fname,
+            fqn=f"{cls_fqn}.{fname}",
+            kind=NodeType.VARIABLE.value,
+            line_start=member.start_point[0] + 1,
+            line_end=member.end_point[0] + 1,
+            parent_fqn=cls_fqn,
+            is_exported=("public" in f_mods),
+            language_family="java",
+            namespace_fqn=ns,
+            return_type=ftype,
+            annotations=f_anns,
+            modifiers=f_mods,
+        )
+        cls_field_entities.append(f_ent)
+        result.entities.append(f_ent)
+
+
+def _extract_method_entity(
+    member: Node,
+    source_bytes: bytes,
+    cls_ent: RawEntity,
+    cls_fqn: str,
+    ns: str,
+    bases: list[str],
+) -> _PendingMethod | None:
+    m_anns, m_mods = _extract_modifiers(member, source_bytes)
+    is_ctor = member.type in ("constructor_declaration", "compact_constructor_declaration")
+    if is_ctor:
+        m_name = "$init"
+        ret_type: str | None = None
+        inner_ret: str | None = None
+    else:
+        mname_node = member.child_by_field_name("name")
+        if mname_node is None:
+            return None
+        m_name = _node_text(mname_node, source_bytes)
+        ret_node = member.child_by_field_name("type")
+        if ret_node is None or ret_node.type == "void_type":
+            ret_type = None
+            inner_ret = None
+        else:
+            raw_ret = _node_text(ret_node, source_bytes)
+            ret_type = strip_type_base(raw_ret)
+            inner_ret = extract_inner_type(raw_ret)
+
+    params_node = member.child_by_field_name("parameters")
+    p_names, p_types, sig_tokens = _extract_params(params_node, source_bytes)
+    var_types = {pn: pt for pn, pt in zip(p_names, p_types, strict=True) if pt}
+
+    body = member.child_by_field_name("body")
+    call_sites: list[CallSite] = []
+    if body is not None:
+        _collect_local_vars(body, source_bytes, var_types, cls_ent.field_types)
+        _collect_calls(body, source_bytes, var_types, cls_ent.field_types, call_sites)
+
+    provides: list[str] = []
+    if ret_type and ({simple_annotation_name(a) for a in m_anns} & _PROVIDE_ANNOTATIONS):
+        provides.append(ret_type)
+
+    m_ent = RawEntity(
+        name=m_name,
+        fqn="",
+        kind=NodeType.FUNCTION.value,
+        line_start=member.start_point[0] + 1,
+        line_end=member.end_point[0] + 1,
+        parent_fqn=cls_fqn,
+        parameters=p_names,
+        provides=provides,
+        is_method=True,
+        is_exported=("public" in m_mods),
+        language_family="java",
+        namespace_fqn=ns,
+        return_type=ret_type,
+        inner_return_type=inner_ret,
+        param_types=p_types,
+        var_types=var_types,
+        call_sites=call_sites,
+        annotations=m_anns,
+        modifiers=m_mods,
+    )
+    if m_name == "configure" and (
+        is_guice_module(bases)
+        or any(b.rsplit(".", 1)[-1].endswith("Module") for b in bases)
+    ):
+        extract_guice_bindings(member, source_bytes, m_ent)
+
+    return _PendingMethod(
+        ent=m_ent,
+        arity=len(p_names),
+        sig_tokens=sig_tokens,
+        line_start=m_ent.line_start,
+    )
 
 
 def _extract_type_node(
@@ -523,107 +724,29 @@ def _extract_type_node(
     cls_field_anns: dict[str, list[str]] = {}
 
     for member in body_members:
-        if member.type != "field_declaration":
-            continue
-        f_anns, f_mods = _extract_modifiers(member, source_bytes)
-        ftype_node = member.child_by_field_name("type")
-        if ftype_node is None:
-            continue
-        ftype = strip_type_base(_node_text(ftype_node, source_bytes))
-        for sub in member.children:
-            if sub.type != "variable_declarator":
-                continue
-            vname_node = sub.child_by_field_name("name")
-            if vname_node is None:
-                continue
-            fname = _node_text(vname_node, source_bytes)
-            has_init = sub.child_by_field_name("value") is not None
-            cls_ent.field_types[fname] = ftype
-            cls_field_anns[fname] = f_anns
-            if "static" not in f_mods:
-                cls_nonstatic.append(ftype)
-                if "final" in f_mods and not has_init:
-                    cls_uninit_finals.append(ftype)
-            f_ent = RawEntity(
-                name=fname,
-                fqn=f"{cls_fqn}.{fname}",
-                kind=NodeType.VARIABLE.value,
-                line_start=member.start_point[0] + 1,
-                line_end=member.end_point[0] + 1,
-                parent_fqn=cls_fqn,
-                is_exported=("public" in f_mods),
-                language_family="java",
-                namespace_fqn=ns,
-                return_type=ftype,
-                annotations=f_anns,
-                modifiers=f_mods,
+        if member.type == "field_declaration":
+            _extract_field_declaration(
+                member,
+                source_bytes,
+                cls_ent,
+                cls_fqn,
+                ns,
+                result,
+                cls_field_entities,
+                cls_uninit_finals,
+                cls_nonstatic,
+                cls_field_anns,
             )
-            cls_field_entities.append(f_ent)
-            result.entities.append(f_ent)
 
     for member in body_members:
         if member.type in _METHOD_NODES:
-            m_anns, m_mods = _extract_modifiers(member, source_bytes)
-            is_ctor = member.type in ("constructor_declaration", "compact_constructor_declaration")
-            if is_ctor:
-                m_name = "$init"
-                ret_type: str | None = None
-            else:
-                mname_node = member.child_by_field_name("name")
-                if mname_node is None:
-                    continue
-                m_name = _node_text(mname_node, source_bytes)
-                ret_node = member.child_by_field_name("type")
-                if ret_node is None or ret_node.type == "void_type":
-                    ret_type = None
-                else:
-                    ret_type = strip_type_base(_node_text(ret_node, source_bytes))
-
-            params_node = member.child_by_field_name("parameters")
-            p_names, p_types, sig_tokens = _extract_params(params_node, source_bytes)
-            var_types = {pn: pt for pn, pt in zip(p_names, p_types, strict=True) if pt}
-
-            body = member.child_by_field_name("body")
-            call_sites: list[CallSite] = []
-            if body is not None:
-                _collect_local_vars(body, source_bytes, var_types, cls_ent.field_types)
-                _collect_calls(body, source_bytes, var_types, cls_ent.field_types, call_sites)
-
-            provides: list[str] = []
-            if ret_type and ({simple_annotation_name(a) for a in m_anns} & _PROVIDE_ANNOTATIONS):
-                provides.append(ret_type)
-
-            m_ent = RawEntity(
-                name=m_name,
-                fqn="",
-                kind=NodeType.FUNCTION.value,
-                line_start=member.start_point[0] + 1,
-                line_end=member.end_point[0] + 1,
-                parent_fqn=cls_fqn,
-                parameters=p_names,
-                provides=provides,
-                is_method=True,
-                is_exported=("public" in m_mods),
-                language_family="java",
-                namespace_fqn=ns,
-                return_type=ret_type,
-                param_types=p_types,
-                var_types=var_types,
-                call_sites=call_sites,
-                annotations=m_anns,
-                modifiers=m_mods,
-            )
-            if m_name == "configure" and is_guice_module(bases):
-                extract_guice_bindings(member, source_bytes, m_ent)
-
-            pending_methods.append(
-                _PendingMethod(
-                    ent=m_ent,
-                    arity=len(p_names),
-                    sig_tokens=sig_tokens,
-                    line_start=m_ent.line_start,
-                )
-            )
+            pm = _extract_method_entity(member, source_bytes, cls_ent, cls_fqn, ns, bases)
+            if pm is not None:
+                pending_methods.append(pm)
+        elif member.type in ("static_initializer", "block"):
+            init_vars: dict[str, str] = {}
+            _collect_local_vars(member, source_bytes, init_vars, cls_ent.field_types)
+            _collect_calls(member, source_bytes, init_vars, cls_ent.field_types, cls_ent.call_sites)
         elif member.type in _TYPE_DECL_NODES:
             _extract_type_node(
                 member,

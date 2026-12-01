@@ -56,6 +56,7 @@ class RawEntity:
     language_family: str = ""
     namespace_fqn: str = ""
     return_type: str | None = None
+    inner_return_type: str | None = None
     param_types: list[str] = field(default_factory=list)
     var_types: dict[str, str] = field(default_factory=dict)
     field_types: dict[str, str] = field(default_factory=dict)

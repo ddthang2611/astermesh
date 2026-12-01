@@ -156,3 +156,23 @@ def test_watcher_deleted_ts_triggers_shadowed_js_reindexing(tmp_path: Path) -> N
     assert builder.graph.has_node("web.src.math.computeTotal")
     assert fired.wait(timeout=1.0)
 
+
+# workspace watcher skips ignored dirs in per-dir mode
+def test_workspace_watcher_iter_watched_dirs_skips_ignored(tmp_path: Path) -> None:
+    from astermesh.graph.watcher import WorkspaceWatcher
+
+    (tmp_path / "src" / "sub").mkdir(parents=True)
+    (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
+    (tmp_path / ".venv" / "lib").mkdir(parents=True)
+    (tmp_path / "excluded").mkdir()
+
+    builder = GraphBuilder(tmp_path, exclude_patterns=["excluded/**"])
+    watcher = WorkspaceWatcher(builder)
+    watched = {p.resolve() for p in watcher._iter_watched_dirs()}
+
+    assert (tmp_path / "src").resolve() in watched
+    assert (tmp_path / "src" / "sub").resolve() in watched
+    assert (tmp_path / "node_modules").resolve() not in watched
+    assert (tmp_path / ".venv").resolve() not in watched
+    assert (tmp_path / "excluded").resolve() not in watched
+

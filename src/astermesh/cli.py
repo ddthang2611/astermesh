@@ -250,7 +250,7 @@ def query(
         typer.echo("Please provide a symbol to locate, or use --overview / --list-communities.")
         return
 
-    query_engine = GraphQuery(graph)
+    query_engine = GraphQuery(graph, index=builder._index)
     results = query_engine.locate(symbol, language=language, path_prefix=path_prefix)
     if not results:
         typer.echo(f"Symbol '{symbol}' not found in codebase.")

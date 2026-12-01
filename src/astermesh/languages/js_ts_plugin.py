@@ -50,8 +50,24 @@ def _path_to_js_module(rel_path: str) -> str:
 class FilePathLinkStrategy(LanguageLinkStrategy):
     """Link JS/TS/Web imports, barrels, renders, and calls."""
 
+    def __init__(self) -> None:
+        self._export_cache: dict[tuple[str, str], str | None] = {}
+        self._cache_index_id: int | None = None
+
+    def invalidate(self) -> None:
+        """Reset cached export resolution table."""
+        self._export_cache.clear()
+        self._cache_index_id = None
+
+    def _sync_cache(self, ctx: LinkContext) -> None:
+        idx_id = id(ctx.index)
+        if self._cache_index_id != idx_id:
+            self._export_cache.clear()
+            self._cache_index_id = idx_id
+
     def link_file(self, parsed: FileParseResult, ctx: LinkContext) -> None:
         """Link JS/TS/Web relations for one file."""
+        self._sync_cache(ctx)
         rel_file = parsed.file_path
         local_aliases, asset_aliases = self._link_imports(parsed, ctx)
         consumed_assets: set[str] = set()
@@ -229,6 +245,7 @@ class FilePathLinkStrategy(LanguageLinkStrategy):
     def _resolve_target_export(
         self, target_file_rel: str, imp_spec: ImportSpec, ctx: LinkContext
     ) -> str | None:
+        self._sync_cache(ctx)
         resolved = self._resolve_export_recursive(target_file_rel, imp_spec, set(), ctx)
         return resolved or target_file_rel
 
@@ -238,6 +255,7 @@ class FilePathLinkStrategy(LanguageLinkStrategy):
         imp_spec: ImportSpec,
         visited: set[tuple[str, str]],
         ctx: LinkContext,
+        cycle_flag: list[bool] | None = None,
     ) -> str | None:
         target_parsed = ctx.index.parsed_files.get(target_file_rel)
         if not target_parsed:
@@ -249,26 +267,44 @@ class FilePathLinkStrategy(LanguageLinkStrategy):
             else ("default" if imp_spec.is_default else (imp_spec.imported_symbol or "__mod__"))
         )
         state = (target_file_rel, lookup_key)
+        if state in self._export_cache:
+            return self._export_cache[state]
         if state in visited:
+            if cycle_flag is not None:
+                cycle_flag[0] = True
             return None
-        visited.add(state)
 
         if imp_spec.is_namespace:
+            self._export_cache[state] = target_parsed.module_fqn
             return target_parsed.module_fqn
-        if imp_spec.is_default:
-            return self._resolve_default_export(
-                target_file_rel, target_parsed, imp_spec, visited, ctx
-            )
-        if not imp_spec.imported_symbol:
+        if not imp_spec.is_default and not imp_spec.imported_symbol:
             return None
-        return self._resolve_named_export(
-            target_file_rel,
-            target_parsed,
-            imp_spec.imported_symbol,
-            imp_spec.local_name,
-            visited,
-            ctx,
-        )
+
+        visited.add(state)
+        local_cycle = [False]
+        try:
+            if imp_spec.is_default:
+                res = self._resolve_default_export(
+                    target_file_rel, target_parsed, imp_spec, visited, ctx, local_cycle
+                )
+            else:
+                res = self._resolve_named_export(
+                    target_file_rel,
+                    target_parsed,
+                    imp_spec.imported_symbol or "",
+                    imp_spec.local_name,
+                    visited,
+                    ctx,
+                    local_cycle,
+                )
+        finally:
+            visited.discard(state)
+
+        if local_cycle[0] and cycle_flag is not None:
+            cycle_flag[0] = True
+        if res is not None or not local_cycle[0]:
+            self._export_cache[state] = res
+        return res
 
     def _resolve_default_export(
         self,
@@ -277,6 +313,7 @@ class FilePathLinkStrategy(LanguageLinkStrategy):
         imp_spec: ImportSpec,
         visited: set[tuple[str, str]],
         ctx: LinkContext,
+        cycle_flag: list[bool] | None = None,
     ) -> str | None:
         sym_table = ctx.index.get_symbol_table(_FAMILY)
         default_alias = target_parsed.export_aliases.get("default")
@@ -285,7 +322,7 @@ class FilePathLinkStrategy(LanguageLinkStrategy):
             if cand in sym_table:
                 return sym_table[cand]
             forwarded = self._resolve_reexported_import(
-                target_file_rel, target_parsed, default_alias, visited, ctx
+                target_file_rel, target_parsed, default_alias, visited, ctx, cycle_flag
             )
             if forwarded:
                 return forwarded
@@ -293,7 +330,7 @@ class FilePathLinkStrategy(LanguageLinkStrategy):
         for rx in target_parsed.reexports:
             if rx.exported_name == "default":
                 forwarded = self._follow_reexport(
-                    target_file_rel, rx, imp_spec.local_name, visited, ctx
+                    target_file_rel, rx, imp_spec.local_name, visited, ctx, cycle_flag
                 )
                 if forwarded:
                     return forwarded
@@ -314,6 +351,7 @@ class FilePathLinkStrategy(LanguageLinkStrategy):
         local_alias: str | None,
         visited: set[tuple[str, str]],
         ctx: LinkContext,
+        cycle_flag: list[bool] | None = None,
     ) -> str | None:
         sym_table = ctx.index.get_symbol_table(_FAMILY)
         local_name = target_parsed.export_aliases.get(req_name, req_name)
@@ -324,14 +362,14 @@ class FilePathLinkStrategy(LanguageLinkStrategy):
         for rx in target_parsed.reexports:
             if rx.exported_name == req_name:
                 forwarded = self._follow_reexport(
-                    target_file_rel, rx, local_alias, visited, ctx
+                    target_file_rel, rx, local_alias, visited, ctx, cycle_flag
                 )
                 if forwarded:
                     return forwarded
 
         if local_name in target_parsed.exported_names or req_name in target_parsed.export_aliases:
             forwarded = self._resolve_reexported_import(
-                target_file_rel, target_parsed, local_name, visited, ctx
+                target_file_rel, target_parsed, local_name, visited, ctx, cycle_flag
             )
             if forwarded:
                 return forwarded
@@ -347,7 +385,9 @@ class FilePathLinkStrategy(LanguageLinkStrategy):
                 raw_specifier=rx.raw_specifier,
                 imported_symbol=req_name,
             )
-            forwarded = self._resolve_export_recursive(sub_path, probe, visited, ctx)
+            forwarded = self._resolve_export_recursive(
+                sub_path, probe, visited, ctx, cycle_flag
+            )
             if forwarded:
                 return forwarded
         return None
@@ -359,13 +399,16 @@ class FilePathLinkStrategy(LanguageLinkStrategy):
         local_name: str,
         visited: set[tuple[str, str]],
         ctx: LinkContext,
+        cycle_flag: list[bool] | None = None,
     ) -> str | None:
         for imp in target_parsed.raw_import_specs:
             if imp.local_name != local_name:
                 continue
             sub_path, _ = ctx.resolver.resolve(target_file_rel, imp.raw_specifier)
             if sub_path and sub_path in ctx.index.parsed_files:
-                return self._resolve_export_recursive(sub_path, imp, visited, ctx)
+                return self._resolve_export_recursive(
+                    sub_path, imp, visited, ctx, cycle_flag
+                )
         return None
 
     def _follow_reexport(
@@ -375,6 +418,7 @@ class FilePathLinkStrategy(LanguageLinkStrategy):
         local_alias: str | None,
         visited: set[tuple[str, str]],
         ctx: LinkContext,
+        cycle_flag: list[bool] | None = None,
     ) -> str | None:
         sub_path, _ = ctx.resolver.resolve(from_file, rx.raw_specifier)
         if not sub_path or sub_path not in ctx.index.parsed_files:
@@ -388,7 +432,7 @@ class FilePathLinkStrategy(LanguageLinkStrategy):
             imported_symbol=None if src_sym == "default" else src_sym,
             is_default=(src_sym == "default"),
         )
-        return self._resolve_export_recursive(sub_path, sub_spec, visited, ctx)
+        return self._resolve_export_recursive(sub_path, sub_spec, visited, ctx, cycle_flag)
 
     def _resolve_local_alias(
         self, clean: str, local_aliases: dict[str, str], ctx: LinkContext
@@ -579,7 +623,12 @@ class JsTsWebLanguagePlugin(LanguagePlugin):
         ".svelte",
     })
     ignore_dirs = frozenset({"node_modules", ".next", ".nuxt", "dist", "build", "coverage"})
-    config_watch_files = frozenset({"tsconfig.json", "jsconfig.json"})
+    config_watch_files = frozenset({
+        "tsconfig.json",
+        "jsconfig.json",
+        "tsconfig.app.json",
+        "package.json",
+    })
 
     def __init__(self) -> None:
         self._parsers: dict[str, tree_sitter.Parser] | None = None

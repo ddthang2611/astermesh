@@ -55,5 +55,6 @@ def collect_body_usages(
                     refs.append(tag_name.split(".")[0])
         elif ctype in ("identifier", "type_identifier"):
             refs.append(node_text(curr, source))
-        stack.extend(curr.children)
+        if curr.named_child_count:
+            stack.extend(curr.named_children)
     return calls, refs, renders, provides

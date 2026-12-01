@@ -127,10 +127,15 @@ def _collect_tables(
     return file_map, file_items, asset_id_map, asset_items
 
 
-def _rewrite_path(path: str, sorted_prefixes: list[tuple[str, str]]) -> str:
-    for did, prefix in sorted_prefixes:
-        if path.startswith(f"{prefix}/"):
-            return f"{did}/{path[len(prefix) + 1 :]}"
+def _rewrite_path(path: str, prefix_to_did: dict[str, str]) -> str:
+    if not prefix_to_did:
+        return path
+    idx = path.rfind("/")
+    while idx > 0:
+        did = prefix_to_did.get(path[:idx])
+        if did is not None:
+            return f"{did}/{path[idx + 1 :]}"
+        idx = path.rfind("/", 0, idx)
     return path
 
 
@@ -140,18 +145,18 @@ def _format_table_lines(
     asset_items: list[tuple[str, str]],
 ) -> list[str]:
     lines: list[str] = []
-    sorted_prefixes = sorted(dir_items, key=lambda item: (-len(item[1]), item[0]))
+    prefix_to_did = {prefix: did for did, prefix in dir_items}
     if dir_items:
         d_entries = ";".join(f"{did}={prefix}" for did, prefix in dir_items)
         lines.append(f"@D {d_entries}")
     if file_items:
         f_entries = ";".join(
-            f"{fid}:{_rewrite_path(fpath, sorted_prefixes)}" for fid, fpath in file_items
+            f"{fid}:{_rewrite_path(fpath, prefix_to_did)}" for fid, fpath in file_items
         )
         lines.append(f"@F {f_entries}")
     if asset_items:
         a_entries = ";".join(
-            f"{aid}:{_rewrite_path(apath, sorted_prefixes)}" for aid, apath in asset_items
+            f"{aid}:{_rewrite_path(apath, prefix_to_did)}" for aid, apath in asset_items
         )
         lines.append(f"@A {a_entries}")
     return lines
@@ -166,15 +171,15 @@ def _build_compressed_table_lines(
     if len(all_paths) < 2:
         return _format_table_lines([], file_items, asset_items)
 
-    prefixes: set[str] = set()
+    prefix_to_paths: dict[str, list[str]] = {}
     for p in all_paths:
         parts = p.split("/")
         for depth in range(1, len(parts)):
             prefix = "/".join(parts[:depth])
             if len(prefix) > 3:
-                prefixes.add(prefix)
+                prefix_to_paths.setdefault(prefix, []).append(p)
 
-    candidates = sorted(prefixes, key=lambda d: (-len(d), d))
+    candidates = sorted(prefix_to_paths.keys(), key=lambda d: (-len(d), d))
     best_lines = _format_table_lines([], file_items, asset_items)
     best_text = "\n".join(best_lines)
     best_chars = len(best_text)
@@ -185,7 +190,7 @@ def _build_compressed_table_lines(
     plen_offset = 1
 
     for prefix in candidates:
-        matched = [p for p in all_paths if p not in covered and p.startswith(f"{prefix}/")]
+        matched = [p for p in prefix_to_paths[prefix] if p not in covered]
         freq = len(matched)
         did = f"d{len(selected) + 1}"
         dir_overhead = len(did) + 1 + len(prefix) + (3 if not selected else 1)
@@ -194,6 +199,11 @@ def _build_compressed_table_lines(
             continue
 
         cut = len(prefix) + plen_offset
+        if saved_chars > freq * 3:
+            selected.append((did, prefix))
+            covered.update(matched)
+            continue
+
         before_seg = ";".join(f"1:{p}" for p in matched)
         d_entry = f"@D {did}={prefix}\n" if not selected else f";{did}={prefix}"
         after_seg = d_entry + ";".join(f"1:{did}/{p[cut:]}" for p in matched)
@@ -302,6 +312,9 @@ def _god_ref_for_community(
     return short_god
 
 
+_VALID_EDGE_OPS: frozenset[str] = frozenset(etype for etype, _ in _EDGE_OP_ORDER)
+
+
 def _format_sym_record(
     graph: nx.MultiDiGraph,
     nid: str,
@@ -312,7 +325,8 @@ def _format_sym_record(
     short_id_map: dict[str, str],
     allowed_targets: set[str] | None,
 ) -> str:
-    ndata = graph.nodes[nid]
+    nodes = graph.nodes
+    ndata = nodes[nid]
     short_id = short_id_map.get(nid, str(ndata.get("name") or nid.split(".")[-1]))
     hub_mark = "*" if is_god else ""
     ntype = _TYPE_ABBR.get(str(ndata.get("type", "")), "e")
@@ -320,12 +334,14 @@ def _format_sym_record(
     l_end = max(l_start, int(ndata.get("line_end") or l_start))
     line_spec = str(l_start) if l_start == l_end else f"{l_start}-{l_end}"
 
-    buckets: dict[str, list[str]] = {etype: [] for etype, _ in _EDGE_OP_ORDER}
-    for _, target, edata in graph.out_edges(nid, data=True):
-        if not graph.has_node(target):
-            continue
-        etype = str(edata.get("type", ""))
-        if etype not in buckets:
+    out_adj = graph.adj.get(nid)
+    if not out_adj:
+        return f"{short_id}{hub_mark}:{ntype}@{line_spec}"
+
+    buckets: dict[str, list[str]] = {}
+    for target, key_dict in out_adj.items():
+        tdata = nodes.get(target)
+        if tdata is None:
             continue
         if (
             allowed_targets is not None
@@ -334,7 +350,14 @@ def _format_sym_record(
         ):
             continue
 
-        tdata = graph.nodes[target]
+        valid_types = [
+            etype
+            for edata in key_dict.values()
+            if (etype := str(edata.get("type", ""))) in _VALID_EDGE_OPS
+        ]
+        if not valid_types:
+            continue
+
         if tdata.get("type") == NodeType.ASSET.value and target in asset_id_map:
             target_ref = asset_id_map[target]
         else:
@@ -342,9 +365,15 @@ def _format_sym_record(
             t_fid = file_map.get(t_file, "")
             t_short = short_id_map.get(target, str(tdata.get("name") or str(target).split(".")[-1]))
             target_ref = t_short if (not t_fid or t_fid == fid) else f"{t_fid}:{t_short}"
-        buckets[etype].append(target_ref)
 
-    ops = "".join(_format_targets(buckets[etype], op) for etype, op in _EDGE_OP_ORDER)
+        for etype in valid_types:
+            buckets.setdefault(etype, []).append(target_ref)
+
+    if not buckets:
+        return f"{short_id}{hub_mark}:{ntype}@{line_spec}"
+    ops = "".join(
+        _format_targets(buckets[etype], op) for etype, op in _EDGE_OP_ORDER if etype in buckets
+    )
     return f"{short_id}{hub_mark}:{ntype}@{line_spec}{ops}"
 
 
@@ -357,11 +386,12 @@ def _group_member_blocks(
     short_id_map: dict[str, str],
     allowed_targets: set[str] | None,
 ) -> list[str]:
+    nodes = graph.nodes
     grouped: dict[str, list[tuple[int, int, str, str, str]]] = {}
     for mid in members:
-        if not graph.has_node(mid):
+        ndata = nodes.get(mid)
+        if ndata is None:
             continue
-        ndata = graph.nodes[mid]
         fpath = str(ndata.get("file_path") or "")
         fid = file_map.get(fpath, "0")
         l_start = int(ndata.get("line_start") or 1)

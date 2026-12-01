@@ -27,7 +27,9 @@ class ASTEngine:
     def supports(self, ext: str) -> bool:
         return self._registry.plugin_for_extension(ext) is not None
 
-    def parse_file(self, file_path: Path, root_path: Path) -> FileParseResult | None:
+    def parse_file(
+        self, file_path: Path, root_path: Path, rel_path: str | None = None
+    ) -> FileParseResult | None:
         plugin = self._registry.plugin_for_extension(file_path.suffix.lower())
         if plugin is None:
             return None
@@ -37,8 +39,12 @@ class ASTEngine:
         except OSError:
             return None
 
-        rel_path = file_path.resolve().relative_to(root_path.resolve()).as_posix()
-        return plugin.parse_file(source_bytes, rel_path, root_path)
+        resolved_rel = (
+            rel_path
+            if rel_path is not None
+            else file_path.resolve().relative_to(root_path.resolve()).as_posix()
+        )
+        return plugin.parse_file(source_bytes, resolved_rel, root_path)
 
     def _path_to_module(self, rel_path: str) -> str:
         p = Path(rel_path)

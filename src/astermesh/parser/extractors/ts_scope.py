@@ -77,7 +77,8 @@ def collect_scope_locals(
             left = curr.child_by_field_name("left")
             if left:
                 collect_pattern_names(left, source, names)
-        stack.extend(curr.children)
+        if curr.named_child_count:
+            stack.extend(curr.named_children)
     return names
 
 

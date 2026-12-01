@@ -194,9 +194,9 @@ indexes
 plan
 /plan
 .plan
-report
-/report
 .report
+report/*
+!report/.gitkeep
 
 # AI agents
 agents
@@ -204,7 +204,8 @@ agents
 /agents
 
 # build and artifact outputs
-xml-graph/
+xml-graph/*
+!xml-graph/.gitkeep
 astermesh-graph/
 output/
 dist/
@@ -215,7 +216,6 @@ dist_skill/
 *.zip
 
 #test prj
-test-prj
-*test-prj
-/test-prj
+test-prj/*
+!test-prj/.gitkeep
 

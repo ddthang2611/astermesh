@@ -14,7 +14,7 @@ LOMBOK_BUILDER_ANNOTATIONS: frozenset[str] = frozenset({"Builder"})
 
 _DI_ANNOTATIONS: frozenset[str] = frozenset({"Autowired", "Inject"})
 _IMMUTABLE_ANNOTATIONS: frozenset[str] = frozenset({"Value.Immutable", "Immutable"})
-_GUICE_MODULE_BASES: frozenset[str] = frozenset({"AbstractModule", "KillBillModule"})
+_GUICE_MODULE_BASES: frozenset[str] = frozenset({"AbstractModule", "PrivateModule"})
 _BIND_RE = re.compile(
     r"\bbind\s*\(\s*([A-Za-z_][\w.$]*?)\.class\s*\)\s*"
     r"\.(?:to|toProvider)\s*\(\s*([A-Za-z_][\w.$]*?)\.class\s*\)"

@@ -96,3 +96,18 @@ def test_exclude_patterns_and_gitignore_in_builder_and_watcher(tmp_path: Path):
     new_res.write_text("export function added() {}\n", encoding="utf-8")
     handler.on_any_event(FileCreatedEvent(str(new_res)))
     assert not builder.graph.has_node("resources/added.js")
+
+
+# storybook filter and compiled exclude matcher
+def test_storybook_test_path_and_compiled_exclude_matcher() -> None:
+    from astermesh.graph.filters import CompiledExcludeMatcher, is_test_path
+
+    assert is_test_path("ui/packages/components/src/Alert.stories.ts")
+    assert is_test_path("src/Button.stories.tsx")
+
+    matcher = CompiledExcludeMatcher(["dist/", "*.snap", "packages/legacy/**", "build/*.js"])
+    assert matcher.matches("ui/dist/index.js", is_dir=False)
+    assert matcher.matches("src/foo.snap", is_dir=False)
+    assert matcher.matches("packages/legacy/old.ts", is_dir=False)
+    assert matcher.matches("build/app.js", is_dir=False)
+    assert not matcher.matches("ui/src/Alert.ts", is_dir=False)

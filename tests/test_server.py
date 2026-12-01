@@ -15,7 +15,7 @@ def _tool_text(res: Any) -> str:
 
 # kiem thu lazy export tren package goc
 def test_package_version_and_lazy_getattr() -> None:
-    assert astermesh.__version__ == "1.4.0"
+    assert astermesh.__version__ == "1.4.1"
     assert astermesh.create_mcp_server is create_mcp_server
     with pytest.raises(AttributeError):
         _ = astermesh.non_existent_symbol

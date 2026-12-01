@@ -1,4 +1,6 @@
+import contextlib
 import os
+import sys
 import threading
 import unicodedata
 from collections.abc import Callable
@@ -21,7 +23,12 @@ _HANDLED_EVENT_TYPES: frozenset[str] = frozenset({
     "deleted",
     "moved",
 })
-_BASE_CONFIG_FILES: frozenset[str] = frozenset({"tsconfig.json", "jsconfig.json"})
+_BASE_CONFIG_FILES: frozenset[str] = frozenset({
+    "tsconfig.json",
+    "jsconfig.json",
+    "tsconfig.app.json",
+    "package.json",
+})
 
 
 # file system change event handler
@@ -31,10 +38,12 @@ class GraphEventHandler(FileSystemEventHandler):
         builder: GraphBuilder,
         on_updated: Callable[[], None] | None = None,
         debounce_sec: float = 0.3,
+        on_dir_created: Callable[[Path], None] | None = None,
     ) -> None:
         self.builder = builder
         self.on_updated = on_updated
         self.debounce_sec = debounce_sec
+        self._on_dir_created = on_dir_created
         self._timer: threading.Timer | None = None
         self._lock = threading.Lock()
 
@@ -120,6 +129,8 @@ class GraphEventHandler(FileSystemEventHandler):
             elif event.is_directory and event.event_type == "created":
                 with self.builder.lock:
                     self.builder.ensure_folder(src_path)
+                if self._on_dir_created is not None:
+                    self._on_dir_created(src_path)
                 self._schedule_callback()
             elif reloaded:
                 self._schedule_callback()
@@ -175,29 +186,83 @@ class WorkspaceWatcher:
     ) -> None:
         self.builder = builder
         self.observer = Observer()
+        self._per_dir_mode = sys.platform.startswith("linux")
+        self._watched_dirs: set[Path] = set()
         self.handler = GraphEventHandler(
-            builder, on_updated=on_updated, debounce_sec=debounce_sec
+            builder,
+            on_updated=on_updated,
+            debounce_sec=debounce_sec,
+            on_dir_created=self._schedule_dir_if_needed if self._per_dir_mode else None,
         )
         self._started = False
+
+    def _schedule_dir_if_needed(self, dir_path: Path) -> None:
+        if not self._started:
+            return
+        try:
+            resolved = dir_path.resolve()
+        except OSError:
+            return
+        if resolved in self._watched_dirs or not resolved.is_dir():
+            return
+        with contextlib.suppress(OSError, RuntimeError):
+            self.observer.schedule(self.handler, str(resolved), recursive=False)
+            self._watched_dirs.add(resolved)
+
+    def _iter_watched_dirs(self) -> list[Path]:
+        dirs: list[Path] = []
+        root = self.builder.root_path
+        plugin_ignores = self.builder.registry.all_ignore_dirs()
+        root_len = len(str(root))
+        for dirpath, dirnames, filenames in os.walk(root):
+            curr_dir = Path(dirpath)
+            rel_dir = (
+                "."
+                if curr_dir == root
+                else (dirpath[root_len:].replace(os.sep, "/").lstrip("/") or ".")
+            )
+            dirs.append(curr_dir)
+            sibling_lower = {f.lower() for f in filenames}
+            kept: list[str] = []
+            for d in dirnames:
+                if (
+                    is_ignored_dir(d)
+                    or d in plugin_ignores
+                    or is_saved_webpage_dir(d, sibling_lower)
+                ):
+                    continue
+                rel_sub = d if rel_dir == "." else f"{rel_dir}/{d}"
+                if self.builder.is_excluded(rel_sub, is_dir=True):
+                    continue
+                kept.append(d)
+            dirnames[:] = kept
+        return dirs
 
     def start(self) -> bool:
         if self._started:
             return True
         try:
-            self.observer.schedule(self.handler, str(self.builder.root_path), recursive=True)
+            if self._per_dir_mode:
+                for watch_dir in self._iter_watched_dirs():
+                    resolved = watch_dir.resolve()
+                    if resolved not in self._watched_dirs:
+                        self.observer.schedule(self.handler, str(resolved), recursive=False)
+                        self._watched_dirs.add(resolved)
+            else:
+                self.observer.schedule(self.handler, str(self.builder.root_path), recursive=True)
             self.observer.daemon = True
             self.observer.start()
             self._started = True
             return True
         except (OSError, RuntimeError):
-            try:
+            with contextlib.suppress(OSError, RuntimeError):
                 self.observer.unschedule_all()
-            except (OSError, RuntimeError):
-                pass
+            self._watched_dirs.clear()
             return False
 
     def stop(self) -> None:
         self.handler.cancel_timer()
+        self._watched_dirs.clear()
         if not self._started:
             return
         self._started = False
