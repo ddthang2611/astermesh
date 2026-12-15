@@ -1,14 +1,21 @@
+import contextlib
 import os
 import threading
 import unicodedata
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
 from astermesh.graph.builder import GraphBuilder
-from astermesh.graph.filters import is_ignored_dir, is_ignored_file, is_saved_webpage_dir
+from astermesh.graph.filters import (
+    is_ignored_dir,
+    is_ignored_file,
+    is_saved_webpage_dir,
+    is_vendor_js_path,
+)
 
 _HANDLED_EVENT_TYPES: frozenset[str] = frozenset({
     "created",
@@ -16,7 +23,12 @@ _HANDLED_EVENT_TYPES: frozenset[str] = frozenset({
     "deleted",
     "moved",
 })
-_CONFIG_FILES: frozenset[str] = frozenset({"tsconfig.json", "jsconfig.json"})
+_BASE_CONFIG_FILES: frozenset[str] = frozenset({
+    "tsconfig.json",
+    "jsconfig.json",
+    "tsconfig.app.json",
+    "package.json",
+})
 
 
 # file system change event handler
@@ -36,17 +48,22 @@ class GraphEventHandler(FileSystemEventHandler):
     def _is_supported_file(self, fpath: Path) -> bool:
         if is_ignored_file(fpath.name):
             return False
-        return self.builder.parser.supports(
-            fpath.suffix.lower()
-        ) or self.builder.satellite.supports(fpath)
+        ext = fpath.suffix.lower()
+        return (
+            self.builder.registry.plugin_for_extension(ext) is not None
+            or self.builder.parser.supports(ext)
+            or self.builder.satellite.supports(fpath)
+        )
 
     # reload resolver config under builder lock
     def _maybe_reload_config(self, *paths: Path) -> bool:
-        if any(p.name in _CONFIG_FILES for p in paths):
+        watch_files = self.builder.registry.all_config_watch_files() | _BASE_CONFIG_FILES
+        if not any(p.name in watch_files for p in paths):
+            return False
+        if any(p.name in _BASE_CONFIG_FILES for p in paths):
             with self.builder.lock:
                 self.builder.resolver.reload_config()
-            return True
-        return False
+        return True
 
     def _is_in_saved_webpage_dir(self, rel: str, is_dir: bool) -> bool:
         parts = rel.split("/")
@@ -64,7 +81,7 @@ class GraphEventHandler(FileSystemEventHandler):
                 return True
         return False
 
-    def _relative_to_root(self, path: Path) -> str | None:
+    def _relative_to_root(self, path: Path, is_dir_hint: bool | None = None) -> str | None:
         try:
             raw_rel = path.resolve().relative_to(self.builder.root_path).as_posix()
         except (OSError, ValueError):
@@ -72,7 +89,12 @@ class GraphEventHandler(FileSystemEventHandler):
         rel = unicodedata.normalize("NFC", raw_rel)
         if is_ignored_dir(rel):
             return None
-        is_dir = path.is_dir()
+        plugin_ignores = self.builder.registry.all_ignore_dirs()
+        if any(seg in plugin_ignores for seg in Path(rel).parts):
+            return None
+        if is_vendor_js_path(rel):
+            return None
+        is_dir = bool(is_dir_hint) or path.is_dir()
         if self.builder.is_excluded(rel, is_dir=is_dir):
             return None
         if self._is_in_saved_webpage_dir(rel, is_dir=is_dir):
@@ -84,15 +106,19 @@ class GraphEventHandler(FileSystemEventHandler):
             return
 
         src_path = Path(os.fsdecode(event.src_path))
-        rel_path = self._relative_to_root(src_path)
+        rel_path = self._relative_to_root(src_path, is_dir_hint=event.is_directory)
         if rel_path is None:
             return
 
         if event.event_type == "deleted":
             reloaded = self._maybe_reload_config(src_path)
-            self.builder.remove_path(rel_path)
-            if reloaded or self._is_supported_file(src_path):
+            if not event.is_directory and self._is_supported_file(src_path):
+                self.builder.update_file(src_path)
                 self._schedule_callback()
+            else:
+                self.builder.remove_path(rel_path)
+                if reloaded:
+                    self._schedule_callback()
         elif event.event_type in ("created", "modified"):
             reloaded = self._maybe_reload_config(src_path)
             if not event.is_directory and self._is_supported_file(src_path):
@@ -108,13 +134,20 @@ class GraphEventHandler(FileSystemEventHandler):
             raw_dest = getattr(event, "dest_path", "")
             dest_str = os.fsdecode(raw_dest) if raw_dest else ""
             dest_path = Path(dest_str) if dest_str else None
-            dest_rel = self._relative_to_root(dest_path) if dest_path is not None else None
+            dest_rel = (
+                self._relative_to_root(dest_path, is_dir_hint=event.is_directory)
+                if dest_path is not None
+                else None
+            )
             if dest_path is not None and dest_rel is not None:
                 reloaded = self._maybe_reload_config(src_path, dest_path)
             else:
                 reloaded = self._maybe_reload_config(src_path)
 
-            self.builder.remove_path(rel_path)
+            if not event.is_directory and self._is_supported_file(src_path):
+                self.builder.update_file(src_path)
+            else:
+                self.builder.remove_path(rel_path)
             if (
                 dest_path is not None
                 and dest_rel is not None
@@ -152,37 +185,49 @@ class WorkspaceWatcher:
         debounce_sec: float = 0.3,
     ) -> None:
         self.builder = builder
-        self.observer = Observer()
+        self.observer: Any | None = None
         self.handler = GraphEventHandler(
-            builder, on_updated=on_updated, debounce_sec=debounce_sec
+            builder,
+            on_updated=on_updated,
+            debounce_sec=debounce_sec,
         )
         self._started = False
 
     def start(self) -> bool:
         if self._started:
             return True
+        observer: Any | None = None
         try:
-            self.observer.schedule(self.handler, str(self.builder.root_path), recursive=True)
-            self.observer.daemon = True
-            self.observer.start()
+            observer = Observer()
+            observer.schedule(self.handler, str(self.builder.root_path), recursive=True)
+            observer.daemon = True
+            observer.start()
+            self.observer = observer
             self._started = True
             return True
         except (OSError, RuntimeError):
-            try:
-                self.observer.unschedule_all()
-            except (OSError, RuntimeError):
-                pass
+            if observer is not None:
+                with contextlib.suppress(OSError, RuntimeError):
+                    observer.unschedule_all()
+                with contextlib.suppress(OSError, RuntimeError):
+                    observer.stop()
+                with contextlib.suppress(OSError, RuntimeError):
+                    if observer.is_alive():
+                        observer.join(timeout=1.0)
+            self.observer = None
             return False
 
     def stop(self) -> None:
         self.handler.cancel_timer()
-        if not self._started:
+        observer = self.observer
+        self.observer = None
+        if not self._started or observer is None:
+            self._started = False
             return
         self._started = False
         try:
-            self.observer.unschedule_all()
-            self.observer.stop()
-            if self.observer.is_alive():
-                self.observer.join(timeout=2.0)
+            observer.stop()
+            if observer.is_alive():
+                observer.join(timeout=2.0)
         except (OSError, RuntimeError):
             return

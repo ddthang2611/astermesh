@@ -1,6 +1,7 @@
 import threading
 from pathlib import Path
 
+import pytest
 from watchdog.events import (
     FileCreatedEvent,
     FileDeletedEvent,
@@ -126,3 +127,71 @@ def test_watcher_ignores_readonly_events_and_locks_reload(tmp_path: Path):
 
     assert lock_busy is True
     assert builder.resolver._has_aliases is True
+
+
+# watcher deleted event recovers shadowed js sibling
+def test_watcher_deleted_ts_triggers_shadowed_js_reindexing(tmp_path: Path) -> None:
+    # arrange
+    web_src = tmp_path / "web" / "src"
+    web_src.mkdir(parents=True)
+    ts_file = web_src / "math.ts"
+    js_file = web_src / "math.js"
+    ts_file.write_text("export function computeTotal(x: number) { return x; }\n", encoding="utf-8")
+    js_file.write_text("export function computeTotal(x) { return x + 1; }\n", encoding="utf-8")
+
+    builder = GraphBuilder(tmp_path)
+    builder.build_full()
+    assert builder.graph.has_node("web/src/math.ts")
+    assert not builder.graph.has_node("web/src/math.js")
+
+    fired = threading.Event()
+    handler = GraphEventHandler(builder, on_updated=fired.set, debounce_sec=0.01)
+
+    # act: delete shadowed ts file and dispatch deleted event
+    ts_file.unlink()
+    handler.on_any_event(FileDeletedEvent(str(ts_file)))
+
+    # assert: shadowed js sibling is re-indexed
+    assert not builder.graph.has_node("web/src/math.ts")
+    assert builder.graph.has_node("web/src/math.js")
+    assert builder.graph.has_node("web.src.math.computeTotal")
+    assert fired.wait(timeout=1.0)
+
+
+# single recursive observer stays O(1) threads across many dirs and fails safely
+def test_workspace_watcher_single_observer_many_subdirs_and_error_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import astermesh.graph.watcher as watcher_mod
+    from astermesh.graph.watcher import WorkspaceWatcher
+
+    for idx in range(160):
+        (tmp_path / f"pkg_{idx}" / "sub").mkdir(parents=True)
+    (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
+    (tmp_path / ".venv" / "lib").mkdir(parents=True)
+    (tmp_path / "excluded").mkdir()
+
+    builder = GraphBuilder(tmp_path, exclude_patterns=["excluded/"])
+    watcher = WorkspaceWatcher(builder)
+
+    threads_before = threading.active_count()
+    assert watcher.start() is True
+    try:
+        threads_delta = threading.active_count() - threads_before
+        assert threads_delta <= 3
+        assert watcher.handler._relative_to_root(tmp_path / "pkg_0" / "a.py") == "pkg_0/a.py"
+        assert (
+            watcher.handler._relative_to_root(tmp_path / "node_modules" / "pkg" / "a.js") is None
+        )
+        assert watcher.handler._relative_to_root(tmp_path / ".venv" / "lib" / "a.py") is None
+        assert watcher.handler._relative_to_root(tmp_path / "excluded", is_dir_hint=True) is None
+    finally:
+        watcher.stop()
+
+    # graceful false when OS inotify limit is hit
+    def _boom() -> None:
+        raise OSError("inotify watch limit reached")
+
+    monkeypatch.setattr(watcher_mod, "Observer", _boom)
+    assert WorkspaceWatcher(builder).start() is False
+
