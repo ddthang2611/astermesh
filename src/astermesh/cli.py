@@ -165,8 +165,11 @@ def serve(
     ] = None,
     respect_gitignore: Annotated[
         bool,
-        typer.Option("--respect-gitignore", help="Also exclude patterns from .gitignore"),
-    ] = False,
+        typer.Option(
+            "--respect-gitignore/--no-respect-gitignore",
+            help="Exclude patterns from .gitignore",
+        ),
+    ] = True,
     max_workspaces: Annotated[
         int,
         typer.Option("--max-workspaces", min=1, help="Max cached workspaces in global mode"),

@@ -354,4 +354,57 @@ def test_server_reports_version_and_avoids_double_build_on_first_bind(
     asyncio.run(_run())
 
 
+# global mcp server respects .gitignore by default
+def test_server_global_mode_respects_gitignore_by_default(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from astermesh.cli import app
+
+    repo = tmp_path / "global_repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "ignored_vendor" / "sub").mkdir(parents=True)
+    (repo / ".gitignore").write_text("ignored_vendor/\n", encoding="utf-8")
+    (repo / "src" / "main.py").write_text("def active_entry(): return 1\n", encoding="utf-8")
+    for idx in range(150):
+        (repo / "ignored_vendor" / "sub" / f"v_{idx}.py").write_text(
+            f"def ignored_fn_{idx}(): return {idx}\n", encoding="utf-8"
+        )
+
+    async def _run() -> None:
+        server = create_mcp_server(root_path=None, watch=False)
+        hit = await server.call_tool(
+            "locate_symbol",
+            {"name": "active_entry", "workspace_path": str(repo)},
+        )
+        assert "src.main.active_entry" in _tool_text(hit)
+
+        miss = await server.call_tool("locate_symbol", {"name": "ignored_fn_0"})
+        assert "ignored_fn_0" not in _tool_text(miss)
+
+    asyncio.run(_run())
+
+    captured: list[tuple[bool, Any]] = []
+
+    class _DummyMcp:
+        def run(self, **kwargs: Any) -> None:
+            return None
+
+    def _fake_create(*_args: Any, **kwargs: Any) -> _DummyMcp:
+        captured.append((bool(kwargs.get("respect_gitignore")), kwargs.get("watch")))
+        return _DummyMcp()
+
+    import astermesh.cli as cli_mod
+
+    orig_create = cli_mod.create_mcp_server
+    cli_mod.create_mcp_server = _fake_create  # type: ignore[assignment]
+    try:
+        r_default = CliRunner().invoke(app, ["serve", "--no-watch"])
+        r_opt_out = CliRunner().invoke(app, ["serve", "--no-watch", "--no-respect-gitignore"])
+    finally:
+        cli_mod.create_mcp_server = orig_create
+    assert r_default.exit_code == 0
+    assert r_opt_out.exit_code == 0
+    assert captured == [(True, False), (False, False)]
+
+
 

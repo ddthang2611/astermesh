@@ -1,6 +1,7 @@
 import threading
 from pathlib import Path
 
+import pytest
 from watchdog.events import (
     FileCreatedEvent,
     FileDeletedEvent,
@@ -157,22 +158,40 @@ def test_watcher_deleted_ts_triggers_shadowed_js_reindexing(tmp_path: Path) -> N
     assert fired.wait(timeout=1.0)
 
 
-# workspace watcher skips ignored dirs in per-dir mode
-def test_workspace_watcher_iter_watched_dirs_skips_ignored(tmp_path: Path) -> None:
+# single recursive observer stays O(1) threads across many dirs and fails safely
+def test_workspace_watcher_single_observer_many_subdirs_and_error_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import astermesh.graph.watcher as watcher_mod
     from astermesh.graph.watcher import WorkspaceWatcher
 
-    (tmp_path / "src" / "sub").mkdir(parents=True)
+    for idx in range(160):
+        (tmp_path / f"pkg_{idx}" / "sub").mkdir(parents=True)
     (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
     (tmp_path / ".venv" / "lib").mkdir(parents=True)
     (tmp_path / "excluded").mkdir()
 
-    builder = GraphBuilder(tmp_path, exclude_patterns=["excluded/**"])
+    builder = GraphBuilder(tmp_path, exclude_patterns=["excluded/"])
     watcher = WorkspaceWatcher(builder)
-    watched = {p.resolve() for p in watcher._iter_watched_dirs()}
 
-    assert (tmp_path / "src").resolve() in watched
-    assert (tmp_path / "src" / "sub").resolve() in watched
-    assert (tmp_path / "node_modules").resolve() not in watched
-    assert (tmp_path / ".venv").resolve() not in watched
-    assert (tmp_path / "excluded").resolve() not in watched
+    threads_before = threading.active_count()
+    assert watcher.start() is True
+    try:
+        threads_delta = threading.active_count() - threads_before
+        assert threads_delta <= 3
+        assert watcher.handler._relative_to_root(tmp_path / "pkg_0" / "a.py") == "pkg_0/a.py"
+        assert (
+            watcher.handler._relative_to_root(tmp_path / "node_modules" / "pkg" / "a.js") is None
+        )
+        assert watcher.handler._relative_to_root(tmp_path / ".venv" / "lib" / "a.py") is None
+        assert watcher.handler._relative_to_root(tmp_path / "excluded", is_dir_hint=True) is None
+    finally:
+        watcher.stop()
+
+    # graceful false when OS inotify limit is hit
+    def _boom() -> None:
+        raise OSError("inotify watch limit reached")
+
+    monkeypatch.setattr(watcher_mod, "Observer", _boom)
+    assert WorkspaceWatcher(builder).start() is False
 

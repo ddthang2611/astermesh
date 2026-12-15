@@ -429,7 +429,7 @@ def create_mcp_server(
     watch: bool = True,
     context_max_tokens: int | None = None,
     exclude_patterns: Sequence[str] | None = None,
-    respect_gitignore: bool = False,
+    respect_gitignore: bool = True,
     max_workspaces: int = DEFAULT_MAX_WORKSPACES,
 ) -> MCPServer:
     mcp = MCPServer(
